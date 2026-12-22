@@ -63,6 +63,19 @@
           <div class="po-icon">▶</div>
         </div>
         <div id="playerMsg" class="player-msg hidden"></div>
+        <!-- v1.19：缓冲提示。只覆盖播放区、不挡右下角按钮的点击 -->
+        <div id="playerBuffering" class="player-buffering hidden">
+          <i class="pb-spin"></i><span>缓冲中…</span>
+        </div>
+        <!-- v1.16：右下角浮动按钮（全屏/小窗/上一集/下一集），浮在画面上 -->
+        <div id="playerFloatActions" class="player-float-actions">
+          <button id="btnPrevEp" class="pf-btn" title="上一集">⏮</button>
+          <button id="btnSkipIntro" class="pf-btn pf-skip hidden" title="跳过片头">跳过片头 ››</button>
+          <button id="btnSkipCfg" class="pf-btn pf-cfg" title="跳过设置（可按本片单独设定片头/片尾秒数）">⏱</button>
+          <button id="btnNextEp" class="pf-btn" title="下一集">⏭</button>
+          <button id="btnFullscreen" class="pf-btn" title="全屏（Esc 退出）">⛶</button>
+          <button id="btnPiP" class="pf-btn" title="小窗播放">⧉</button>
+        </div>
         <div id="playerControls" class="player-controls">
           <button id="btnPP" class="pc-btn" title="播放 / 暂停">⏸</button>
           <span id="pcTime" class="pc-time">00:00 / 00:00</span>
@@ -80,10 +93,6 @@
         <div class="side-title">选集 <span id="episodeCount"></span></div>
         <div id="episodeList" class="episode-list"></div>
       </div>
-    </div>
-    <div class="player-tools" id="playerTools">
-      <button id="btnFullscreen" class="ghost-btn" title="全屏播放（Esc 退出）">⛶ 全屏</button>
-      <button id="btnPiP" class="ghost-btn" title="小窗播放（画中画）">⧉ 小窗</button>
     </div>
   </div>
 
@@ -110,6 +119,35 @@
       <div class="modal-actions">
         <button id="btnLineCancel" class="ghost-btn">取消</button>
         <button id="btnLineAuto" class="ghost-btn" title="按站点数与直播源质量自动选一条">⚡ 自动选最优</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- v1.20：每部剧独立的片头/片尾跳过设置（播放中随时可改） -->
+  <div id="skipCfgDialog" class="modal hidden">
+    <div class="modal-card">
+      <h3>跳过设置</h3>
+      <p class="muted" style="font-size:12px">只作用于当前这一部：<b id="skipCfgTitle">—</b><br>
+        改动立即生效，之后播放同一部仍沿用；点「恢复全局」可撤掉单独设定。</p>
+      <div class="set-row">
+        <span>跳过片头</span>
+        <input type="number" id="skipCfgIntro" min="0" max="600" value="90" class="set-num">
+        <span class="muted" style="font-size:11px">秒，0=关闭</span>
+      </div>
+      <div class="set-row">
+        <span>片尾下一集</span>
+        <input type="number" id="skipCfgOutro" min="0" max="600" value="120" class="set-num">
+        <span class="muted" style="font-size:11px">秒，0=关闭</span>
+      </div>
+      <div class="set-row">
+        <span>片尾自适应</span>
+        <label class="switch"><input type="checkbox" id="skipCfgAuto" checked><i></i></label>
+        <span class="muted" style="font-size:11px">开：短剧自动少跳</span>
+      </div>
+      <div class="modal-actions" style="margin-top:14px;">
+        <button id="skipCfgApply" class="primary-btn">应用到本片</button>
+        <button id="skipCfgReset" class="ghost-btn">恢复全局</button>
+        <button id="skipCfgClose" class="ghost-btn">关闭</button>
       </div>
     </div>
   </div>
@@ -159,6 +197,29 @@
       </div>
 
       <div class="set-group">
+        <div class="set-title">播放（点播）</div>
+        <div class="set-row">
+          <span>跳过片头（秒）</span>
+          <input type="number" id="inSkipIntro" min="0" max="600" value="90" class="set-num">
+          <span class="muted" style="font-size:11px">0=关闭，开局自动显示"跳过片头"按钮</span>
+        </div>
+        <div class="set-row">
+          <span>片尾下一集（秒）</span>
+          <input type="number" id="inSkipOutro" min="0" max="600" value="120" class="set-num">
+          <span class="muted" style="font-size:11px">0=关闭，距片尾该秒数时自动播下一集</span>
+        </div>
+        <div class="set-row">
+          <span>片尾自适应</span>
+          <label class="switch"><input type="checkbox" id="swOutroAuto" checked><i></i></label>
+          <span class="muted" style="font-size:11px">开：短剧自动少跳片尾；关：严格用上面的秒数</span>
+        </div>
+        <div class="set-row">
+          <span>播放偏好</span>
+          <span class="muted" style="font-size:11px">音量 / 静音 / 倍速会自动记住，下次播放沿用</span>
+        </div>
+      </div>
+
+      <div class="set-group">
         <div class="set-title">配置管理</div>
         <div class="set-row">
           <span>配置存储位置</span>
@@ -194,8 +255,40 @@
 
   <div id="toast" class="toast hidden"></div>
 </div>
-<script src="vendor/hls.min.js"></script>
-<script src="vendor/artplayer.min.js"></script>
 <script src="app.js"></script>
+<!-- v1.16：播放器库（hls 414KB + artplayer 134KB）改为首屏后异步加载，
+     启动不再同步解析 548KB 脚本；playEpisode 会等待 ensurePlayerLibs() 就绪。 -->
+<script>
+(function () {
+  var promise = null;
+  function loadScript(src) {
+    return new Promise(function (res) {
+      var s = document.createElement('script');
+      s.src = src; s.onload = function(){ res(true); }; s.onerror = function(){ res(false); };
+      document.head.appendChild(s);
+    });
+  }
+  // 只启动一次；真正把加载推迟到调用时（idle 或用户点播放）
+  window.__ensurePlayerLibs = function () {
+    if (!promise) {
+      promise = Promise.all([
+        loadScript('vendor/hls.min.js'),
+        loadScript('vendor/artplayer.min.js')
+      ]).then(function (r) { return r.every(Boolean); });
+    }
+    return promise;
+  };
+  // 首屏空闲后再预加载，用户点播放时通常已就绪
+  if (window.requestIdleCallback) requestIdleCallback(function () { window.__ensurePlayerLibs(); }, { timeout: 1200 });
+  else setTimeout(function () { window.__ensurePlayerLibs(); }, 300);
+
+  // v1.18：mpegts.js 只给 FLV 点播用，必须懒加载，不能进首屏预加载。
+  var flvPromise = null;
+  window.__ensureFlvLibs = function () {
+    if (!flvPromise) flvPromise = loadScript('vendor/mpegts.min.js');
+    return flvPromise;
+  };
+})();
+</script>
 </body>
 </html>

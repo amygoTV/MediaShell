@@ -10,6 +10,11 @@ afterAllArtifactBuild: scripts/apply_final_icon.js
 files:
   - "**/*"
   - "!node_modules/**"
+extraResources:
+  - from: seed
+    to: resources/seed
+  - from: players
+    to: resources/players
 asar: true
 compression: maximum
 win:

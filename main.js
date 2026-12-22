@@ -45,11 +45,86 @@ try {
 const APP_DIR = __dirname;
 // 持久化数据目录：单文件 EXE 每次解压到临时目录，因此允许用 MSHELL_DATA 环境变量固定到 D 盘；
 // 目录版则默认用 APP_DIR 上两级的 userdata。绝不写 %APPDATA%(C 盘)。
-const DATA_DIR = process.env.MSHELL_DATA || path.join(APP_DIR, '..', '..', 'userdata');
+//
+// v1.20.1 修正（关键）：便携版（NSIS portable）会把整个应用解压到
+//   %TEMP%\MediaShellData\  再从那里启动应用，因此 **process.execPath 指向的是
+//   临时解压副本，不是用户双击的那个 exe**。v1.20 误用 path.dirname(process.execPath)
+//   当作「exe 同级目录」，于是便携版的数据目录落到 %TEMP%\MediaShellData\userdata ——
+//   每次启动都是全新空目录（订阅/设置/历史全丢），而 exe 同级目录根本没有 userdata。
+//   NSIS 本身已经注入了正确路径：PORTABLE_EXECUTABLE_FILE = 用户真正双击的 exe 完整路径，
+//   PORTABLE_EXECUTABLE_DIR = 该 exe 所在目录。优先用它们，回退到 process.execPath。
+const PORTABLE_EXE_FILE = process.env.PORTABLE_EXECUTABLE_FILE || '';
+const PORTABLE_EXE_DIR = process.env.PORTABLE_EXECUTABLE_DIR || '';
+const IS_PORTABLE = !!(PORTABLE_EXE_FILE || PORTABLE_EXE_DIR);
+const EXE_DIR = PORTABLE_EXE_FILE
+  ? path.dirname(PORTABLE_EXE_FILE)
+  : (PORTABLE_EXE_DIR || path.dirname(process.execPath));
+// v1.21：目录可写性探测。便携版可能被放到只读目录、U 盘或 Program Files，
+// 写不进去时退回 %LOCALAPPDATA%\MediaShell，至少保证应用能启动并保存配置。
+function ensureWritableDir(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, '.ms-write-test');
+    fs.writeFileSync(probe, '1');
+    fs.unlinkSync(probe);
+    return true;
+  } catch (e) { return false; }
+}
+function localAppDataDir() {
+  return path.join(
+    process.env.LOCALAPPDATA || process.env.APPDATA || process.env.TEMP || '.',
+    'MediaShell'
+  );
+}
+// v1.21：便携版的数据目录必须跟着 exe 走。
+// 旧逻辑会回落到 D:\MediaShell\userdata —— 本机恰好有这份部署，所以便携版
+// 「看起来正常」；拷到别的电脑没有这个目录，启动就是空壳（无订阅/无设置），
+// 这才是「便携版换机不能用」的根因。现在便携版绝不借用本机固定路径。
+function resolveDataDir() {
+  if (process.env.MSHELL_DATA) return process.env.MSHELL_DATA;
+  if (!app.isPackaged) return path.join(APP_DIR, '..', '..', 'userdata');
+  const sibling = path.join(EXE_DIR, 'userdata');
+  if (IS_PORTABLE) {
+    if (ensureWritableDir(sibling)) return sibling;
+    const fallback = localAppDataDir();
+    if (ensureWritableDir(fallback)) return fallback;
+    return sibling;
+  }
+  // 目录版：exe 同级 userdata 优先；旧部署兼容 D:\MediaShell\userdata。
+  if (ensureWritableDir(sibling)) return sibling;
+  const shared = 'D:\\MediaShell\\userdata';
+  try {
+    if (fs.existsSync(shared) && fs.statSync(shared).isDirectory()) return shared;
+  } catch (e) {}
+  const fallback = localAppDataDir();
+  if (ensureWritableDir(fallback)) return fallback;
+  return sibling;
+}
+const DATA_DIR = resolveDataDir();
 const CONFIG_DIR = path.join(APP_DIR, 'config');
 
 try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (e) {}
 app.setPath('userData', DATA_DIR);
+
+// v1.21：首次运行播种。打包时把订阅/设置放进 resources/seed/，目标文件不存在才复制。
+// 这样便携版拷到新电脑，第一次打开就带着站点和播放器设置，而不是空壳引导页。
+function seedUserData() {
+  const seedDir = path.join(process.resourcesPath || APP_DIR, 'seed');
+  const targets = [
+    ['subscription.json', path.join(DATA_DIR, 'subscription.json')],
+    ['settings.json', path.join(DATA_DIR, 'settings.json')],
+  ];
+  for (const [name, dest] of targets) {
+    try {
+      if (fs.existsSync(dest)) continue;
+      const src = path.join(seedDir, name);
+      if (!fs.existsSync(src)) continue;
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(src, dest);
+    } catch (e) {}
+  }
+}
+seedUserData();
 
 // 用户配置存储：订阅/设置都存在 DATA_DIR，应用本身不内置任何影视资源（空壳首启）
 const userStore = new UserStore(DATA_DIR);
@@ -498,6 +573,23 @@ function isInsecureCertHost(hostname) {
   return INSECURE_CERT_HOSTS.some((d) => h === d || h.endsWith('.' + d));
 }
 
+// v1.14：连接池（keep-alive）—— 采集站一次搜索/首页会连发多个请求，
+// 每次重建 TCP+TLS 握手很慢（实测连续请求 65ms → 复用后 54ms，约 17%）。
+// 分三个池，避免证书策略串味：
+//   严格 HTTPS 池：绝大多数域名，正常校验证书；
+//   宽松 HTTPS 池：仅自签名/过期证书白名单域名（光速/虎牙），跳过校验；
+//   HTTP 池：明文站。
+// ⚠️ 不能把白名单域名塞进严格池再靠 per-request 的 rejectUnauthorized 绕过——
+// keep-alive 复用的 socket 不会重新握手，per-request TLS 选项不生效。
+const AGENT_OPTS = { keepAlive: true, keepAliveMsecs: 1000, maxSockets: 12, maxFreeSockets: 6, timeout: 15000 };
+const agentHttpsStrict = new https.Agent(AGENT_OPTS);
+const agentHttpsLoose = new https.Agent(Object.assign({}, AGENT_OPTS, { rejectUnauthorized: false }));
+const agentHttp = new http.Agent(AGENT_OPTS);
+function agentFor(urlObj) {
+  if (urlObj.protocol !== 'https:') return agentHttp;
+  return isInsecureCertHost(urlObj.hostname) ? agentHttpsLoose : agentHttpsStrict;
+}
+
 function httpGet(rawUrl, headers, timeout, deadline, depth) {
   return new Promise((resolve, reject) => {
     let url;
@@ -512,11 +604,13 @@ function httpGet(rawUrl, headers, timeout, deadline, depth) {
       hostname: url.hostname,
       port: url.port || undefined,
       path: url.pathname + url.search,
+      // v1.14：用连接池复用 TCP/TLS；不能再发 Connection: close，否则每次都新建连接。
+      // headers 里若显式传了 Connection 仍以调用方为准（保留可覆盖性）。
+      agent: agentFor(url),
       headers: Object.assign({
         'User-Agent': DEFAULT_UA,
         'Accept': '*/*',
         'Accept-Encoding': 'gzip, deflate',
-        'Connection': 'close',
       }, headers || {}),
     };
     // v1.13.6：UA 归一化。
@@ -528,12 +622,24 @@ function httpGet(rawUrl, headers, timeout, deadline, depth) {
     if (String(opts.headers['User-Agent'] || '').toLowerCase() === 'okhttp/3.15') {
       opts.headers['User-Agent'] = DEFAULT_UA;
     }
-    // v1.13.6：白名单域名跳过证书校验（自签名 + 已过期，见上方注释）
-    if (mod === https && isInsecureCertHost(url.hostname)) {
-      opts.rejectUnauthorized = false;
-      opts.checkServerIdentity = () => undefined;
-    }
+    // v1.13.6：白名单域名跳过证书校验（自签名 + 已过期，见上方注释）。
+    // v1.14：改为在 agentHttpsLoose 上统一设置，这里不再传 per-request TLS 选项——
+    // 实测 per-request 的 checkServerIdentity 函数会破坏 keep-alive 的 socket key 匹配，
+    // 导致连接池失效（4 次请求卡住不复用）。白名单判断已包含在 agentFor() 中。
     let gotHeaders = false;
+    // v1.20：硬墙钟超时。req.setTimeout 只是「socket 空闲」计时器，收到数据就重置，
+    // 实测采集站会「先给响应头、body 卡住不结束」——此时 socket 一直有活动，
+    // setTimeout 永远不触发，一个分类请求能挂 100~240 秒，把整页聚合拖死。
+    // 这里额外挂一个墙钟定时器，到点一律 destroy，总耗时严格受 deadline 约束。
+    let hardTimer = null;
+    const armHard = (ms) => {
+      if (hardTimer) clearTimeout(hardTimer);
+      hardTimer = setTimeout(() => {
+        try { req.destroy(new Error('timeout')); } catch (e) {}
+      }, Math.max(1, ms));
+    };
+    const clearHard = () => { if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; } };
+    armHard(left);
     const req = mod.request(opts, (res) => {
       gotHeaders = true;
       req.setTimeout(0);           // 已收到响应头，取消 socket 空闲超时
@@ -542,16 +648,19 @@ function httpGet(rawUrl, headers, timeout, deadline, depth) {
         res.resume();
         let next;
         try { next = new URL(res.headers.location, rawUrl).href; }
-        catch (e) { return reject(e); }
+        catch (e) { clearHard(); return reject(e); }
         // 安全：拒绝跟随到可疑域名（采集站过期后被拍卖跳转到博彩站）
         if (isBlockedUrl(next)) {
+          clearHard();
           return reject(new Error('目标被重定向到可疑站点，已阻止：' + (new URL(next)).hostname));
         }
+        clearHard();
         return httpGet(next, headers, timeout, deadline, depth + 1).then(resolve, reject);
       }
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
+        clearHard();
         let buf = Buffer.concat(chunks);
         const enc = String(res.headers['content-encoding'] || '');
         if (/gzip/i.test(enc)) { try { buf = zlib.gunzipSync(buf); } catch (e) {} }
@@ -565,12 +674,12 @@ function httpGet(rawUrl, headers, timeout, deadline, depth) {
         }
         resolve({ status: res.statusCode, body, headers: res.headers, bytes: buf.length });
       });
-      res.on('error', reject);
+      res.on('error', (e) => { clearHard(); reject(e); });
     });
     req.setTimeout(left, () => {
-      if (!gotHeaders) req.destroy(new Error('timeout'));
+      if (!gotHeaders) { clearHard(); req.destroy(new Error('timeout')); }
     });
-    req.on('error', reject);
+    req.on('error', (e) => { clearHard(); reject(e); });
     req.end();
   });
 }
@@ -624,12 +733,15 @@ ipcMain.handle('save-config', async (_e, name, content) => {
 // 浏览器内 HLS 软解在电脑上很卡；调用轻量硬件解码播放器体验接近手机端。
 const PLAYER_CANDIDATES = {
   mpv: [
+    // v1.21：包内自带的 mpv（extraResources -> resources/players/mpv.exe）。
+    // 便携版换机时不必再要求对方手动放 D:\MediaShellPlayers\mpv.exe。
+    path.join(process.resourcesPath || '', 'players', 'mpv.exe'),
+    // 也支持把 players 文件夹放在 exe 同级，跟 exe 一起拷走
+    path.join(EXE_DIR, 'players', 'mpv.exe'),
+    path.join(DATA_DIR, 'players', 'mpv.exe'),
     'C:\\Program Files\\mpv\\mpv.exe',
     'C:\\Program Files (x86)\\mpv\\mpv.exe',
-    // 固定 D 盘位置：便携版每次解压到临时目录、DATA_DIR 随之变化，
-    // 故用一个不受解压影响的绝对路径作为首选自带位置（v1.10.0）
     'D:\\MediaShellPlayers\\mpv.exe',
-    path.join(DATA_DIR, 'players', 'mpv.exe'),
   ],
   vlc: [
     'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe',
@@ -1314,10 +1426,14 @@ ipcMain.handle('probe-stream', async (_e, url) => {
     let u;
     try { u = new URL(target); } catch (e) { return resolve({ ok: false, error: 'bad url' }); }
     const mod = u.protocol === 'https:' ? https : http;
+    // v1.18：与采集链路对齐——浏览器 UA + 连接池/证书白名单策略。
+    // 旧代码直发 okhttp/3.15 且不用 agent，会把用浏览器 UA 才响应的源误判成坏线，
+    // 自签名/过期证书白名单域名也会探测失败（同源问题 v1.13.6 已在 httpGet 修过）。
     const req = mod.request({
       method: 'GET', hostname: u.hostname, port: u.port || undefined,
       path: u.pathname + u.search,
-      headers: { 'User-Agent': 'okhttp/3.15', 'Accept': '*/*', 'Range': 'bytes=0-1023' },
+      agent: agentFor(u),
+      headers: { 'User-Agent': DEFAULT_UA, 'Accept': '*/*', 'Range': 'bytes=0-1023' },
       timeout: 8000,
     }, (r) => {
       if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) {

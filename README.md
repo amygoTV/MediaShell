@@ -4,6 +4,35 @@
 
 ## 版本
 
+### v1.21.0
+- **真·便携版**：拷到别的电脑就能用。修掉「本机好用、换机即空壳」的三重叠加根因：① 数据目录不再回落 `D:\MediaShell\userdata`，便携版只跟 exe 走（`PORTABLE_EXECUTABLE_DIR` → exe 同级 `userdata`，不可写时退 `%LOCALAPPDATA%\MediaShell`）；② 内置 mpv 到 `resources/players`，不再依赖本机绝对路径；③ 首启从 `resources/seed` 播种订阅与设置。
+- 新增 `seedUserData()`、`ensureWritableDir()`；`electron-builder.yml` 增加 `extraResources`；`scripts/test_datadir_v1201.js` 7/7。
+- 产物 `MediaShell-1.21.0-portable.exe`（103,648,704 字节，MD5 `76CE5207213FDE7057ED62F9A8A6E88B`）已发布 Release。
+
+### v1.20.2 / v1.20.1
+- **浮层按钮层叠穿透修复**：ArtPlayer 的 `.art-video-player` 不建立层叠上下文，其子层 `.art-video`(z=10)/`.art-bottom`(z=60) 压过 `#playerFloatActions`(z=8)。改 `z-index:200` + opacity 0.85 + drop-shadow。
+- **便携版数据目录**：NSIS portable 解压到 `%TEMP%\MediaShellData` 后 `process.execPath` 指向临时副本，改用 NSIS 注入的 `PORTABLE_EXECUTABLE_FILE`/`PORTABLE_EXECUTABLE_DIR`。
+- 分发链规则：目录版只需换 `resources/app.asar`，单文件便携版代码内嵌 exe 必须重打包。
+
+### v1.20.0
+- **分类四路候选展开** `resolveCatTids()`：修掉闪电站 59 分类全扁平、父类 `t=2` 返回空导致的「电视剧分类匹配不到资源」；新增分类缓存（TTL 5 分钟）、多站兜底合并。
+- **主进程硬墙钟超时** `armHard()/clearHard()`：`req.setTimeout()` 收到响应头后失效，body 卡住会挂 105s+，改为定时器 `req.destroy()`。
+- **单片级片头片尾跳过设置**：优先级 单片 > 全局 > 默认，右下浮层 `⏱` 按钮 + 配置弹窗。
+- 数据目录规则改为 exe 同级 `userdata`（`MSHELL_DATA` 可覆盖）。实测 D 盘部署版逐站「电视剧」海报全部正常。
+
+### v1.19.0
+- 音量/倍速记忆（`ms_play_prefs`，250ms 节流落盘）、缓冲提示（`waiting` 延迟 300ms 显示、`playing` 立即隐藏）、片尾自适应 `effectiveOutro()`。
+- 测试 smoke 71 + v119 30 + CDP 13 全绿。
+
+### v1.18.0
+- hls.js 1.5.17 → **1.7.4**，去掉强制最高码率改自动 ABR + 可选画质档；修通 Referer 链路（`siteReferer()`）；mpegts.js 1.8.2 懒加载补 FLV 点播（失败换线再回退 mpv）；点播线路健康换线；`probe-stream` UA 统一为浏览器 UA。
+
+### v1.17.0
+- 移植影视仓三项机制：失败源降级休息（SourceBench，3 轮/30min/双通道）、配置刷新四态 `classifyCfgRefresh()`、详情落盘缓存（40 部/3 天/原子写）。
+
+### v1.16.0 / v1.15.0 / v1.14.0
+- v1.16 启动提速 + 点播上下集/跳过片头交互增强；v1.15 接口解析提速（渐进搜索）；v1.14 真续播（历史进度写 `pos` 后打开时跳进度）+ 点播失效自动换线。
+
 ### v1.13.7
 - **修复直播右下角浮层按钮「点了没反应」**：v1.13.5 的浮层窗口设了 `focusable: false`，Windows 会给它加 `WS_EX_NOACTIVATE` 扩展样式，该样式使窗口**不参与鼠标命中测试** → 点击直接穿透到下层，浮层页面收不到任何指针事件（实测 click/down 计数为 0）。改为 `focusable: true` 后点击正常。
 - **顺带修掉监听器累积**：preload 的 `onLiveOverlayAction` 每次调用都 `ipcRenderer.on` 注册新监听且永不移除，而 `bindLiveControls()` 每次进直播页都会调一次 → 监听器越积越多，一次点击触发 N 次切换，偶数次时状态来回切，同样表现为「没反应」。改为**单例订阅**（重复调用先 `removeListener` 再挂）。
@@ -189,17 +218,29 @@ python3 scripts/build_live_sources.py --probe-limit 60    # 快速通道
 ## 目录结构
 
 ```
-DesktopShell/
-  main.js          Electron 主进程：窗口、配置读取、HTTP 代理、外部播放器
+MediaShell/
+  main.js          Electron 主进程：窗口、配置读取、HTTP 代理、外部播放器、数据目录
   preload.js       contextBridge 安全暴露 IPC
   index.html       页面结构
+  overlay.html     直播画面右下角浮层（全屏/小窗/跳过设置）
   style.css        深色大屏样式
   app.js           渲染逻辑：站点/分类/海报墙/搜索/详情/直播/播放
-  config/          内置配置（YSCSites.json、三份直播 txt 等）
-  vendor/hls.min.js  HLS 播放器
+  config/          内置配置（YSCSites.json、直播 txt、channel_plan.json 等）
+  vendor/          ArtPlayer 5.4.0 / hls.js 1.7.4 / mpegts.js 1.8.2
+  seed/            首启播种到 userdata 的默认订阅与设置
+  players/         便携版内置 mpv 存放位置（大文件不入库，见目录内说明）
+  scripts/         smoke_test.js + 各版本专项单测 + 打包/图标脚本
+  tools/           真实 Electron / CDP 端到端验证与排障工具
   build.bat         打包脚本
   .gitignore
 ```
+
+## 构建
+
+Electron 28.3.3 + electron-builder 24.13.3，无需 npm 依赖即可运行（前端库已放 `vendor/`）。打包前需准备 `node_modules/electron/dist`（Electron 运行时）与 nsis 缓存；`players/` 内自备 `mpv.exe` 与 `d3dcompiler_43.dll` 才能产出「换机即用」的真便携版（共约 126MB，体积原因不入库）。
+
+- 目录版部署：只替换 `resources/app.asar`。
+- 便携版部署：代码内嵌在 exe 里，**必须重新打包**；每次换新 output 目录，复用会 `EBUSY` 或混入旧产物。
 
 ## 许可
 

@@ -12,6 +12,7 @@ const state = {
   bootReady: false,   // 启动测速完成标记
   typeMap: {},       // siteKey -> {name:id}
   catList: {},       // siteKey -> [{id,name,pid}] 站点真实分类(来自 ac=list 的 class 字段)
+  catCache: {},      // v1.20：分类结果内存缓存（5 分钟 TTL），避免反复打站触发限流
   favorites: loadLS('ms_favorites', []),
   history: loadLS('ms_history', []),
   playerHls: null,
@@ -19,6 +20,9 @@ const state = {
   art: null,
   artHls: null,
   currentPlay: null, // {title, episodes, srcIdx}
+  // v1.14：续播待办——历史页点击时写入，详情加载完成后消费并清空
+  // { pos(秒), ep(集名), src(线路名) }；只在「从历史进入」时有值
+  pendingResume: null,
   settings: {},      // 用户设置（主题/弹幕等），由主进程持久化
   shellMode: true,   // 空壳模式：还没导入任何影视接口
 };
@@ -31,6 +35,119 @@ function toast(msg) {
 }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function isCMS(site) { return /^https?:\/\//i.test(String(site.api || '')); }
+
+// ---- v1.17：失败源降级休息（借鉴影视仓 SourceBench，JS 独立实现，不复制其代码）----
+// 机制：某站连续 N 轮「别人有结果、它没有」→ 休息一段时间不参与搜索；
+// 有响应立即清零；全站都在休息时全部恢复（宁可慢答也不要无答）。状态落盘，重启有效。
+// 关键：只在同一轮里「有别的站成功」时才记失败——全网断网时谁都不记，避免误伤。
+const BENCH = {
+  LANES: ['search', 'discovery'],
+  FAILED_ROUNDS: 3,
+  REST_MS: 30 * 60 * 1000,
+  KEY: 'ms_site_bench',
+};
+function benchLoad() {
+  const d = loadLS(BENCH.KEY, null);
+  const out = {};
+  BENCH.LANES.forEach((lane) => { out[lane] = (d && d[lane] && typeof d[lane] === 'object') ? d[lane] : {}; });
+  return out;
+}
+let siteBench = benchLoad();
+function benchSave() { saveLS(BENCH.KEY, siteBench); }
+function benchLane(lane) { return BENCH.LANES.indexOf(lane) >= 0 ? lane : 'search'; }
+// 休息剩余毫秒（0=不休息）；时钟回退或残留超长记录都视为未休息
+function benchRemaining(id, lane) {
+  const e = (siteBench[benchLane(lane)] || {})[id];
+  if (!e || !e.until) return 0;
+  const left = e.until - Date.now();
+  return (left > 0 && left <= BENCH.REST_MS) ? left : 0;
+}
+function benchResting(id, lane) { return benchRemaining(id, lane) > 0; }
+// 过滤出可用站点；若全部在休息则返回原列表（避免无站可搜）
+function benchActive(items, lane, idOf) {
+  const key = idOf || ((x) => x && x.key);
+  const active = items.filter((x) => !benchResting(key(x), lane));
+  return active.length ? active : items;
+}
+// 记一次失败：仅在「本轮有别的站成功」时由调用方触发；休息中忽略
+function benchFailed(id, lane) {
+  if (!id) return;
+  const L = benchLane(lane), map = siteBench[L];
+  if (benchResting(id, L)) return;
+  const e = map[id] || (map[id] = { rounds: 0, until: 0 });
+  e.rounds = Math.min((e.rounds || 0) + 1, BENCH.FAILED_ROUNDS);
+  if (e.rounds >= BENCH.FAILED_ROUNDS) e.until = Date.now() + BENCH.REST_MS;
+  benchSave();
+}
+function benchAnswered(id, lane) {
+  if (!id) return;
+  const L = benchLane(lane), map = siteBench[L];
+  if (map[id]) { delete map[id]; benchSave(); }
+}
+
+// ---- v1.17：配置刷新四态判定（借鉴影视仓 VodConfigFetch，JS 独立实现）----
+// 重拉订阅地址时区分四种结果，决定是否覆盖落盘配置：
+//   SAME / CHANGED   —— 正常拿到配置；
+//   UNREACHABLE      —— 网络/超时/5xx：保留上次成功配置（不限时长），不覆盖；
+//   REFUSED          —— 明确拒绝（msg / 空 sites / 非法 JSON）：也不覆盖现有配置，
+//                       但提示用户"地址返回的不是有效配置"，与网络问题区分开。
+// 纯函数，便于单测；不碰 state / 不落盘。
+function classifyCfgRefresh(r, prevCfg) {
+  if (r && r.error) return 'UNREACHABLE';
+  if (!r || !r.body) return 'UNREACHABLE';
+  let next;
+  try { next = JSON.parse(r.body); } catch (e) { return 'REFUSED'; }
+  if (!next || typeof next !== 'object') return 'REFUSED';
+  if (next.msg) return 'REFUSED';                       // 服务端明确回了消息（非配置）
+  if (!Array.isArray(next.sites) || !next.sites.length) return 'REFUSED';  // 多级索引不算末级配置
+  if (prevCfg && JSON.stringify(next) === JSON.stringify(prevCfg)) return 'SAME';
+  return 'CHANGED';
+}
+// 记录一次成功配置的轻量元信息（不含 sites 正文，避免重复占用空间）
+function saveCfgMeta(cfg, url) {
+  try {
+    saveLS('ms_cfg_meta', { url: url || '', at: Date.now(), sites: (cfg && cfg.sites || []).length });
+  } catch (e) {}
+}
+
+// ---- v1.17：详情落盘缓存（借鉴影视仓 VodDetailCache，JS 独立实现）----
+// 最近看过的详情存到 localStorage，从历史再打开时先用旧详情秒起播、后台再拉新的。
+// 只存渲染必需的精简字段（播放列表可能很长），40 部 / 3 天 TTL，按配置+站+片 MD5 命名。
+const DETAIL_DISK = { KEY: 'ms_detail_disk', TTL: 3 * 24 * 60 * 60 * 1000, MAX: 40, VERSION: 1 };
+const DETAIL_FIELDS = ['vod_name', 'vod_pic', 'vod_class', 'vod_year', 'vod_actor', 'vod_content', 'vod_remarks', 'vod_play_from', 'vod_play_url', 'vod_id'];
+function detailKey(site, id) { return (state.config && state.config.url || '') + '|' + site.key + '|' + id; }
+function detailHash(s) {
+  // 轻量 32 位哈希（FNV-1a），避免引入 crypto；localStorage 键足够
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = (h * 0x01000193) >>> 0; }
+  return h.toString(36);
+}
+function detailDiskLoad() { const d = loadLS(DETAIL_DISK.KEY, null); return (d && d.v === DETAIL_DISK.VERSION && d.items && typeof d.items === 'object') ? d.items : {}; }
+function detailDiskGet(site, id) {
+  const items = detailDiskLoad();
+  const rec = items[detailHash(detailKey(site, id))];
+  if (!rec) return null;
+  const age = Date.now() - rec.at;
+  if (age < 0 || age >= DETAIL_DISK.TTL) { delete items[detailHash(detailKey(site, id))]; saveLS(DETAIL_DISK.KEY, { v: DETAIL_DISK.VERSION, items }); return null; }
+  return rec.d;
+}
+function detailDiskPut(site, id, v) {
+  // 无可播放地址不存（避免缓存半成品）
+  if (!v || !v.vod_play_url) return;
+  const slim = {};
+  DETAIL_FIELDS.forEach((k) => { if (v[k] != null) slim[k] = v[k]; });
+  try {
+    const items = detailDiskLoad();
+    items[detailHash(detailKey(site, id))] = { at: Date.now(), d: slim };
+    // 超限：按时间淘汰最旧的（保留 MAX 部）
+    const keys = Object.keys(items);
+    if (keys.length > DETAIL_DISK.MAX) {
+      keys.sort((a, b) => (items[a].at || 0) - (items[b].at || 0));
+      keys.slice(0, keys.length - DETAIL_DISK.MAX).forEach((k) => delete items[k]);
+    }
+    saveLS(DETAIL_DISK.KEY, { v: DETAIL_DISK.VERSION, items });
+  } catch (e) {}   // localStorage 满：静默跳过，不影响播放
+}
 
 // ---------- 设置（主题 / 弹幕）----------
 function applyTheme(theme) {
@@ -116,6 +233,12 @@ function renderSites() {
 
 // ---------- CMS helpers ----------
 function apiBase(site) { return String(site.api).replace(/[?&]$/, ''); }
+// v1.18：给点播 HLS 请求补 Referer。优先用站点配置里显式写的 referer；
+// 没有就回退到该站 API 的 origin（采集站防盗链通常按同源校验）。
+function siteReferer(site) {
+  if (site && site.referer) return String(site.referer);
+  try { return new URL(apiBase(site)).origin + '/'; } catch (e) { return ''; }
+}
 function join(base, params) {
   const q = Object.keys(params).filter((k) => params[k] !== undefined && params[k] !== null)
     .map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(params[k])).join('&');
@@ -371,7 +494,9 @@ async function loadHomeData(siteParam, catsParam) {
 
   // 第二步：分类并发拉取。实测部分站点 ac=list 会挂起到 12s+，
   // 因此给分类单独设较短超时，失败也不影响首页内容展示。
-  const catPromise = cmsGet(join(apiBase(site), { ac: 'list' }), 5000)
+  // v1.14：分类超时收紧到 3.5s（实测量子站 ac=list 要 4s+，但视频列表 0.9s 就好；
+  // 分类栏有骨架占位 + 从视频反推的兜底，不该让它拖住首屏）。
+  const catPromise = cmsGet(join(apiBase(site), { ac: 'list' }), 3500)
     .then((d) => d).catch(() => null);
 
   if (token !== homeToken) return;   // 用户已切换站点，丢弃本次结果
@@ -428,18 +553,9 @@ async function loadHomeData(siteParam, catsParam) {
       }
     });
   }
-  // 分类是核心功能，首轮失败再补一次（部分站点首包会挂起）
-  if (!cats2.length) {
-    try {
-      const retry = await cmsGet(join(base, { ac: 'list' }), 6000);
-      const arr = retry.class || retry.type || [];
-      (Array.isArray(arr) ? arr : Object.values(arr)).forEach((x) => {
-        if (x && x.type_name != null && x.type_id != null) {
-          cats2.push({ id: x.type_id, name: String(x.type_name), pid: x.type_pid != null ? x.type_pid : 0 });
-        }
-      });
-    } catch (e) {}
-  }
+  // v1.14：去掉同步重试（旧版首轮 5s 超时后再等 6s retry，最坏 11s 才出分类栏）。
+  // 分类拿不到时直接用下面「从视频列表反推」的兜底，秒级填充；
+  // 后台刷新会补回真实分类，用户无感。
   // 兜底：从视频列表里的 type_name/type_id 反推
   if (!cats2.length && items.length) {
     const seen = {};
@@ -457,15 +573,30 @@ async function loadHomeData(siteParam, catsParam) {
   bindCatBar(site, cats, items, first);
 }
 
-// 后台静默刷新缓存，不打断当前界面
+// 后台静默刷新缓存，不打断当前界面。
+// v1.14：加冷却锁——缓存命中时用户可能来回切页，旧版每次命中都发一个后台请求，
+// 短时间内叠好几个。3 分钟内同一站只刷一次，且用 in-flight 标记防并发重入。
+refreshHomeInBackground._last = {};
+refreshHomeInBackground._inflight = {};
 async function refreshHomeInBackground(site, cats, token) {
+  const key = site.key;
+  const now = Date.now();
+  if (refreshHomeInBackground._inflight[key]) return;
+  if (now - (refreshHomeInBackground._last[key] || 0) < 3 * 60 * 1000) return;
+  refreshHomeInBackground._last[key] = now;
+  refreshHomeInBackground._inflight[key] = true;
   try {
     const base = apiBase(site);
     const d = await cmsGet(join(base, { ac: 'videolist', pg: 1 }), 8000);
     if (token !== homeToken) return;
     const items = d.list || [];
     if (items.length) homeCache[site.key] = { items, first: d, at: Date.now() };
-  } catch (e) {}
+  } catch (e) {
+    // 刷新失败时清掉冷却，下次还能重试
+    delete refreshHomeInBackground._last[key];
+  } finally {
+    delete refreshHomeInBackground._inflight[key];
+  }
 }
 
 function buildBanner(site, items) {
@@ -621,7 +752,11 @@ function bindCatPills(site, cats, items, first) {
 // 展开成一组语义相关的子类再聚合。
 // 注意：这是**叠加**机制 —— 站点若真的给父类返回数据，仍优先用父类自己的数据。
 const PARENT_GROUPS = [
-  { parent: '连续剧', kids: ['国产剧', '大陆剧', '港澳剧', '香港剧', '台剧', '台湾剧', '日剧', '韩剧', '泰剧', '欧美剧', '欧美', '古装仙侠', '仙侠', '现代都市', '都市', '穿越年代', '穿越', '言情总裁', '重生民国', '反转爽剧', '脑洞悬疑', '悬疑', '战争', '军旅', '职场', '校园', '剧情', '连续剧'] },
+  { parent: '连续剧', kids: ['国产剧', '大陆剧', '港澳剧', '香港剧', '台剧', '台湾剧', '日剧', '韩剧', '泰剧', '欧美剧', '欧美', '海外剧', '美剧', '英剧', '古装仙侠', '仙侠', '现代都市', '都市', '穿越年代', '穿越', '言情总裁', '重生民国', '反转爽剧', '脑洞悬疑', '悬疑', '战争', '军旅', '职场', '校园', '剧情', '连续剧', '剧集'] },
+  // v1.20：实测「闪电影视」59 个分类全是顶级（type_pid 全空），父类叫「电视剧」而非「连续剧」，
+  // 两者语义相同 → 补同一套 kids，避免电视剧入口因名字对不上而空。
+  { parent: '电视剧', kids: ['国产剧', '大陆剧', '港澳剧', '香港剧', '台剧', '台湾剧', '日剧', '韩剧', '泰剧', '欧美剧', '欧美', '海外剧', '美剧', '英剧', '古装仙侠', '仙侠', '现代都市', '都市', '穿越年代', '穿越', '言情总裁', '重生民国', '反转爽剧', '脑洞悬疑', '悬疑', '战争', '军旅', '职场', '校园', '剧情', '连续剧', '剧集'] },
+  { parent: '剧集', kids: ['国产剧', '大陆剧', '港澳剧', '香港剧', '台剧', '台湾剧', '日剧', '韩剧', '泰剧', '欧美剧', '海外剧', '美剧', '剧情', '剧集'] },
   { parent: '电影', kids: ['动作片', '喜剧片', '爱情片', '科幻片', '科幻', '恐怖片', '剧情片', '战争片', '纪录片', '伦理片', '犯罪片', '悬疑片', '动画片', '国语片', '粤语片', '电影'] },
   { parent: '综艺', kids: ['大陆综艺', '日韩综艺', '港台综艺', '欧美综艺', '综艺'] },
   { parent: '动漫', kids: ['中国动漫', '日本动漫', '欧美动漫', '动漫电影', '国漫', '日漫', '欧美漫', '动画', '动漫'] },
@@ -633,36 +768,148 @@ const PARENT_GROUPS = [
   { parent: '预告片', kids: ['预告片'] },
 ];
 
-// 把某分类名解析成「要聚合的 type_id 列表」
+// v1.20：父类名的语义提示词 —— 用于在「扁平分类」的站上找同类兄弟。
+// 例：父类叫「电视剧」，兄弟是 国产剧/韩剧/日剧…（都含「剧」），与 type_pid 无关。
+function parentNameHint(name) {
+  const n = String(name || '');
+  if (n.indexOf('综艺') >= 0) return '综艺';
+  if (n.indexOf('动漫') >= 0) return '动漫';
+  if (n.indexOf('短剧') >= 0) return '短剧';
+  if (n.indexOf('漫剧') >= 0) return '漫剧';
+  if (n.indexOf('剧') >= 0) return '剧';
+  if (n.indexOf('影') >= 0) return '影';
+  if (n.indexOf('纪录片') >= 0) return '纪录';
+  return '';
+}
+
+// 把某分类名解析成「要聚合的 type_id 列表」。
+// v1.20：改成四路候选并集，因为实测站点的 type_pid 层级极不可靠——
+//   闪电影视 59 个分类全是顶级（type_pid 空），红牛是 44 个且主站接口会限流，
+//   原先只靠「PARENT_GROUPS 名字精确匹配」+「pid 直系子类」必然取不到「电视剧」的资源。
+//   1) 站点真实子孙链（递归 type_pid，最多 2 层）
+//   2) 语义表精确名匹配（PARENT_GROUPS）
+//   3) 启发式兄弟（父类含「剧」→ 同站所有含「剧」的分类）
+//   4) 兜底：该站前 16 个分类（配合够数早停，成本可控）
 function resolveCatTids(site, name, ownTid) {
   const real = state.catList[site.key] || [];
-  const grp = PARENT_GROUPS.find((g) => g.parent === name);
-  if (!grp) return ownTid != null ? [ownTid] : [];
-  const kids = [];
-  grp.kids.forEach((k) => {
-    real.forEach((c) => {
-      if (String(c.name) === k && !kids.some((x) => String(x) === String(c.id))) kids.push(c.id);
+  const out = [];
+  const push = (id) => {
+    if (id == null) return;
+    const s = String(id);
+    if (!out.some((x) => String(x) === s)) out.push(id);
+  };
+  // 父类自身排最前（站点若真给它数据，优先用自己的）
+  if (ownTid != null) push(ownTid);
+  // 1) 真实子孙链
+  if (ownTid != null) {
+    const kids = real.filter((c) => String(c.pid) === String(ownTid));
+    kids.forEach((k) => {
+      push(k.id);
+      real.forEach((g) => { if (String(g.pid) === String(k.id)) push(g.id); });
     });
+  }
+  // 2) 语义表精确名
+  const grp = PARENT_GROUPS.find((g) => g.parent === name);
+  if (grp) {
+    grp.kids.forEach((k) => real.forEach((c) => { if (String(c.name) === k) push(c.id); }));
+  }
+  // 3) 启发式兄弟
+  const hint = parentNameHint(name);
+  if (hint) {
+    real.forEach((c) => {
+      const n = String(c.name);
+      if (n === name) return;
+      if (hint === '剧') {
+        // 「剧」类里排除动画/综艺/短剧等语义完全不同的分支，避免把一堆无关分类拉进来
+        if (/短剧|漫剧|动漫|综艺/.test(n)) return;
+        if (n.indexOf('剧') >= 0) push(c.id);
+      } else if (n.indexOf(hint) >= 0) {
+        push(c.id);
+      }
+    });
+  }
+  // 4) 兜底：站内前 16 个分类
+  if (!out.length) real.slice(0, 16).forEach((c) => push(c.id));
+  return out;
+}
+
+// v1.14：并发受限的子分类聚合 —— 旧版一次并发 20 个子分类请求，
+// 既容易触发采集站限流，又要等满最慢的 6s（Promise.all 木桶效应）。
+// 改为：并发上限 6，按到达顺序收集，拿到 enough 条就提前 resolve（不再等剩余请求）。
+// 注：已发出的请求无法取消，但结果不再阻塞渲染；它们会在超时后自然结束。
+async function fetchChildrenCapped(site, ids, enough, timeoutMs) {
+  const out = [];
+  const seen = new Set();
+  let cursor = 0, settled = 0;
+  const total = ids.length;
+  return new Promise((resolve) => {
+    if (!total) return resolve(out);
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(out); } };
+    // v1.20：总兜底放宽到 timeoutMs+1.5s。实测采集站单个分类请求要 0.5~7s，
+    // 原来 6.5s 的兜底会在慢站上"一个都没回来"就返回空列表（表现为分类无资源）。
+    let timer = setTimeout(finish, (timeoutMs || 6000) + 1500);   // 总兜底
+    // v1.20：并发 6 → 4，并在发请求之间错峰 80ms。
+    // 实测闪电影视对并发敏感：6 路并发会被限流，导致「所有候选一起失败、分类空」。
+    const worker = async () => {
+      while (!done && cursor < total) {
+        const id = ids[cursor++];
+        try {
+          const d = await cmsGet(join(apiBase(site), { ac: 'videolist', t: id, pg: 1 }), timeoutMs || 6000);
+          const arr = Array.isArray(d.list) ? d.list : [];
+          for (const v of arr) {
+            const k = (v.vod_id != null ? v.vod_id : '') + '|' + (v.vod_name || '');
+            if (seen.has(k)) continue;
+            seen.add(k); out.push(v);
+            if (enough && out.length >= enough) break;
+          }
+        } catch (e) {}
+        settled++;
+        if ((enough && out.length >= enough) || settled >= total) {
+          clearTimeout(timer); finish(); return;
+        }
+        // 错峰：避免同一瞬间打出一串请求触发站方限流
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    };
+    for (let i = 0; i < Math.min(4, total); i++) worker();
   });
-  // 父类自身有数据时优先用它，否则用子类聚合
-  if (ownTid != null) return [ownTid].concat(kids.filter((k) => String(k) !== String(ownTid)));
-  return kids;
 }
 
 // 取分类资源：父类(type_pid=0且有子类)本身常无数据，聚合其子类；否则直接取该 type_id
+// v1.20：父类无数据时不再只找「pid 直系子类」，改用 resolveCatTids 的四路通用候选
+// （实测多个站分类是扁平的，pid 全空 → 原逻辑必然拿不到资源）。
 async function fetchCategoryList(site, tid, pg) {
   pg = pg || 1;
   const d = await cmsGet(join(apiBase(site), { ac: 'videolist', t: tid, pg }), 9000);
   let list = d.list || [];
   if (list.length) return list;
-  const children = (state.catList[site.key] || []).filter((c) => String(c.pid) === String(tid));
+  const catName = (state.catList[site.key] || []).find((c) => String(c.id) === String(tid));
+  const children = resolveCatTids(site, catName ? catName.name : '', tid)
+    .filter((x) => String(x) !== String(tid));
   if (children.length) {
-    const parts = await Promise.all(children.slice(0, 20).map((c) =>
-      cmsGet(join(apiBase(site), { ac: 'videolist', t: c.id, pg: 1 }), 6000).then((x) => x.list || []).catch(() => [])
-    ));
-    list = parts.reduce((a, b) => a.concat(b), []);
+    list = await fetchChildrenCapped(site, children.slice(0, 24), 40, 9000);
   }
   return list;
+}
+
+// v1.20：分类结果内存缓存（5 分钟 TTL）。
+// 采集站对频繁请求会限流（实测连打十几个分类请求后 ac=list 只返回 9 个甚至失败），
+// 用户在应用里反复进出同一分类时复用缓存，可大幅降低打站压力。
+const CAT_CACHE_TTL = 5 * 60 * 1000;
+function catCacheKey(site, name, tid) {
+  return String((site && site.key) || '') + '|' + String(name || '') + '|' + String(tid == null ? '' : tid);
+}
+function catCacheGet(key) {
+  const c = (state.catCache || {})[key];
+  if (!c) return null;
+  if (Date.now() - c.at > CAT_CACHE_TTL) { delete state.catCache[key]; return null; }
+  return c.list || null;
+}
+function catCachePut(key, list) {
+  if (!list || !list.length) return;
+  if (!state.catCache) state.catCache = {};
+  state.catCache[key] = { at: Date.now(), list: list };
 }
 
 // 按分类名取资源：父类自身无数据时，自动展开成语义相关的子类并聚合。
@@ -671,32 +918,24 @@ async function fetchCategoryList(site, tid, pg) {
 //   2) 查不到 → 用 resolveCatTids 展开的子类列表并发取，合并去重
 async function fetchCategoryByName(site, name, ownTid, limit) {
   limit = limit || 60;
+  const ckey = catCacheKey(site, name, ownTid);
+  const cached = catCacheGet(ckey);
+  if (cached) return cached.slice(0, limit);
   // 1) 原有精确匹配路径
   if (ownTid != null) {
     try {
       const list = await fetchCategoryList(site, ownTid, 1);
-      if (list && list.length) return list.slice(0, limit);
+      if (list && list.length) { catCachePut(ckey, list); return list.slice(0, limit); }
     } catch (e) {}
   }
   // 2) 父类子类聚合路径
   const tids = resolveCatTids(site, name, ownTid);
   if (!tids.length) return [];
-  const parts = await Promise.all(tids.slice(0, 24).map((id) =>
-    cmsGet(join(apiBase(site), { ac: 'videolist', t: id, pg: 1 }), 7000)
-      .then((x) => x.list || []).catch(() => [])
-  ));
-  const seen = new Set();
-  const out = [];
-  for (const arr of parts) {
-    for (const v of arr) {
-      const k = (v.vod_id != null ? v.vod_id : '') + '|' + (v.vod_name || '');
-      if (seen.has(k)) continue;
-      seen.add(k);
-      out.push(v);
-      if (out.length >= limit) return out;
-    }
-  }
-  return out;
+  // v1.14：同样改为并发受限 + 够数早停，避免 24 个请求全发且等满 7s
+  // v1.20：候选收到前 8 个（实测前 8 个里通常已有足够资源）、兜底放宽到 10.5s、够数降到 40
+  const list = await fetchChildrenCapped(site, tids.slice(0, 8), Math.min(limit, 40), 9000);
+  if (list && list.length) catCachePut(ckey, list);
+  return list;
 }
 
 function renderTVRows(site, items, first) {
@@ -772,8 +1011,60 @@ function bindPosters(box, site) {
   watchImages(box);
 }
 
+// v1.20：当前站取不到该分类资源时，自动合并其它 CMS 站的结果。
+// 背景：采集站本身波动大（实测光速/虎牙被劫持、量子慢、红牛会限流、闪电视限流后
+// ac=list 只回 9 个分类），单站取空不代表「没有这部剧」。
+// 与旧版「第一个有结果的站就换过去」不同，这里**合并最多 3 个站**的结果并去重，
+// 每条带 __siteKey（点开时用来源站取详情），一个站抽风不影响其它站的内容。
+async function fetchCategoryFromOtherSites(curSite, name, limit) {
+  const sites = (state.sites || []).filter((s) => s && s !== curSite && isCMS(s) && !benchResting(s.key, 'discovery'));
+  if (!sites.length) return { list: [], site: null, sites: [] };
+  const merged = [];
+  const seen = new Set();
+  const used = [];
+  const failed = [];
+  let cursor = 0, done = false;
+  return new Promise((resolve) => {
+    const finish = () => {
+      if (!done) {
+        done = true;
+        // v1.20：只有「本轮有别的站成功」时才给失败站记一次失败（沿用 v1.17 的原则，
+        // 全网故障时不误伤）。连续 3 轮失败该站会进 30 分钟休息名单。
+        if (used.length) failed.forEach((k) => benchFailed(k, 'discovery'));
+        resolve({ list: merged, site: used[0] || null, sites: used });
+      }
+    };
+    const timer = setTimeout(finish, 16000);   // 总兜底
+    const worker = async () => {
+      while (!done && cursor < sites.length && used.length < 3) {
+        const s = sites[cursor++];
+        try {
+          await fetchCats(s);
+          const tid = resolveTid(s, name);
+          const list = await fetchCategoryByName(s, name, tid, 60);
+          if (list && list.length) {
+            list.forEach((v) => {
+              const k = (v.vod_id != null ? v.vod_id : '') + '|' + (v.vod_name || '');
+              if (seen.has(k)) return;
+              seen.add(k);
+              v.__siteKey = s.key;      // 记录来源站，点开时用对应站取详情
+              merged.push(v);
+            });
+            used.push(s);
+            if (merged.length >= (limit || 120)) { clearTimeout(timer); finish(); return; }
+          } else {
+            failed.push(s.key);
+          }
+        } catch (e) { failed.push(s.key); }
+      }
+      if (cursor >= sites.length) { clearTimeout(timer); finish(); }
+    };
+    for (let i = 0; i < Math.min(3, sites.length); i++) worker();
+  });
+}
+
 async function openCategory(name, tidHint) {
-  const s = state.site;
+  let s = state.site;
   const c = $('#content');
   const isAll = (name === '__all__');
   const title = isAll ? '全部资源' : name;
@@ -782,19 +1073,31 @@ async function openCategory(name, tidHint) {
   $('.crumb').onclick = renderHome;
   if (isAll) { await loadCategoryPage(s, undefined, title, 1); return; }
   let tid = tidHint || resolveTid(s, name);
-  // 父类（连续剧/综艺/动漫/短剧…）自身无数据时，展开子类聚合后再展示
-  const isParent = PARENT_GROUPS.some((g) => g.parent === name);
+  // 父类（连续剧/电视剧/综艺/动漫/短剧…）自身无数据时，展开子类聚合后再展示
+  // v1.20：父类判定放宽 —— 站点里存在「同语义兄弟分类」也算父类（扁平分类站的关键修复）
+  const isParent = PARENT_GROUPS.some((g) => g.parent === name)
+    || (tid != null && resolveCatTids(s, name, tid).length > 1)
+    || (tid == null && resolveCatTids(s, name, null).length > 0);
   if (!tid && !isParent) {
     $('#catList').innerHTML = '<div class="empty">无法解析分类「' + esc(name) + '」的 type_id。<br>该分类在当前站点不存在或接口暂不可用。<br>可尝试顶部搜索框找片。</div>';
     return;
   }
   if (isParent) {
-    const list = await fetchCategoryByName(s, name, tid, 120);
+    let list = await fetchCategoryByName(s, name, tid, 120);
+    let altSites = [];
+    if (!list.length) {
+      // 当前站没有 → 合并其它站的结果（采集站波动是常态）
+      const alt = await fetchCategoryFromOtherSites(s, name, 120);
+      if (alt.list && alt.list.length) { list = alt.list; altSites = alt.sites || []; }
+    }
     $('#catList').innerHTML = list.length
       ? list.map(posterHTML).join('')
-      : '<div class="empty">该分类暂无数据<br><span class="muted" style="font-size:12px">可试试其它站点或用搜索</span></div>';
+      : '<div class="empty">该分类暂无数据<br><span class="muted" style="font-size:12px">当前站与其它站都没取到，可试试顶部搜索框找片，或换个站点</span></div>';
     bindPosters($('#catList'), s);
     $('#catPager').innerHTML = '';
+    if (altSites.length) {
+      toast('「' + name + '」在当前站无资源，已合并「' + altSites.map((x) => x.name).join('、') + '」的结果');
+    }
     return;
   }
   await loadCategoryPage(s, tid, name, 1);
@@ -847,17 +1150,21 @@ async function fetchDetail(site, id) {
     // 优先精确匹配请求的 id，匹配不到再退而取第一条（部分站 id 类型不一致）
     return L.find((v) => String(v.vod_id) === String(want)) || L[0];
   };
+  const remember = (v) => {
+    detailCache.set(key, { v, at: Date.now() });
+    detailDiskPut(site, id, v);   // v1.17：落盘，供历史秒起播
+  };
   try {
     const d = await cmsGet(join(apiBase(site), { ac: 'videolist', ids: id }), 8000);
     const v = pick(d, id);
-    if (v) { detailCache.set(key, { v, at: Date.now() }); return v; }
+    if (v) { remember(v); return v; }
   } catch (e) {}
   // 回退：个别站只认 id
   try {
     const d = await cmsGet(join(apiBase(site), { ac: 'videolist', id }), 8000);
     const v = pick(d, id);
     // 只有精确匹配 id 才算成功，否则说明站点忽略了参数，返回的是首页数据
-    if (v && String(v.vod_id) === String(id)) { detailCache.set(key, { v, at: Date.now() }); return v; }
+    if (v && String(v.vod_id) === String(id)) { remember(v); return v; }
   } catch (e) {}
   return null;
 }
@@ -876,6 +1183,24 @@ async function openDetail(site, id, fallbackName) {
     renderDetail(site, cached.v, fallbackName, id);
     return;
   }
+
+  // v1.17：落盘缓存命中 → 先用旧详情秒渲染（历史再打开不用等网络），后台再拉新详情。
+  const disk = detailDiskGet(site, id);
+  const myToken = (openDetail._token = (openDetail._token || 0) + 1);
+  if (disk) {
+    detailCache.set(site.key + '|' + id, { v: disk, at: Date.now() });
+    renderDetail(site, disk, fallbackName, id);
+    // 后台静默刷新：有新详情且用户还在本页、未开始播放时无感重渲染
+    fetchDetail(site, id).then((fresh) => {
+      if (!fresh || myToken !== openDetail._token) return;
+      if ($('#player') && !$('#player').classList.contains('hidden')) return;  // 已在播放，不打断
+      if (!$('.detail') || !$('#content')) return;
+      if (JSON.stringify(fresh.vod_play_url) === JSON.stringify(disk.vod_play_url)) return;  // 线路无变化
+      renderDetail(site, fresh, fallbackName, id);
+    }).catch(() => {});
+    return;
+  }
+
   c.innerHTML = '<div class="empty"><span class="spinner"></span>加载详情…</div>';
   const v = await fetchDetail(site, id);
   if (!v) {
@@ -894,12 +1219,14 @@ function renderDetail(site, v, fallbackName, id) {
   const c = $('#content');
   const playFrom = String(v.vod_play_from || '').split('$$$').filter(Boolean);
   const playUrl = String(v.vod_play_url || '').split('$$$').filter(Boolean);
+  const referer = siteReferer(site);
   const sources = (playUrl.length ? playUrl : ['']).map((blk, i) => ({
     name: playFrom[i] || ('线路' + (i + 1)),
     eps: blk.split('#').map((seg) => {
       const p = seg.indexOf('$');
       return p > 0 ? { name: seg.slice(0, p), url: seg.slice(p + 1) } : { name: '第' + (i + 1) + '集', url: seg };
-    }).filter((e) => /^https?:\/\//i.test(e.url) || /\.m3u8?/i.test(e.url)),
+    }).filter((e) => /^https?:\/\//i.test(e.url) || /\.m3u8?/i.test(e.url))
+      .map((e) => { e.referer = referer; return e; }),
   }));
   const pic = v.vod_pic && /^https?:/i.test(v.vod_pic)
     ? ' style="background-image:url(' + esc(v.vod_pic) + ')"' : '';
@@ -924,16 +1251,40 @@ function renderDetail(site, v, fallbackName, id) {
       $$('.ep', epGrid).forEach((x) => x.classList.remove('active'));
       el.classList.add('active');
       const ep = sources[cur].eps[+el.dataset.i];
-      openPlayer(v.vod_name || fallbackName, [ep], 0, { site: site.name, id });
+      openPlayer(v.vod_name || fallbackName, [ep], 0, { site: site.name, id, srcName: sources[cur].name, allSources: sources, srcIdx: cur });
     });
   }
   renderEps();
   $('#btnPlayFirst').onclick = () => {
     const eps = sources[cur] ? sources[cur].eps : [];
     if (!eps.length) { toast('没有可播放地址'); return; }
-    openPlayer(v.vod_name || fallbackName, eps, 0, { site: site.name, id });
+    openPlayer(v.vod_name || fallbackName, eps, 0, { site: site.name, id, srcName: sources[cur].name, allSources: sources, srcIdx: cur });
   };
   addHistory({ name: v.vod_name || fallbackName, id, site: site.name, siteKey: site.key, pic: v.vod_pic, type: 'vod' });
+
+  // v1.14：真·续播——从历史页进入时，按记忆的线路/集名定位，自动播放并跳到上次时间点。
+  // 历史里只有集名（ep）与秒数（pos），线路名（src）为可选项；定位失败则回退第一集，不打扰用户。
+  const resume = state.pendingResume;
+  if (resume && resume.pos > 0) {
+    state.pendingResume = null;
+    let sIdx = 0, eIdx = 0;
+    if (resume.src) {
+      const hit = sources.findIndex((s) => s.name === resume.src);
+      if (hit >= 0) sIdx = hit;
+    }
+    const eps = sources[sIdx] ? sources[sIdx].eps : [];
+    if (resume.ep && eps.length) {
+      const hit = eps.findIndex((e) => e.name === resume.ep);
+      if (hit >= 0) eIdx = hit;
+    }
+    if (eps.length) {
+      // 用 setTimeout 让详情 DOM 先稳定，再进播放器（避免 openPlayer 里 $$('.ep') 拿到旧节点）
+      setTimeout(() => {
+        openPlayer(v.vod_name || fallbackName, eps, eIdx, { site: site.name, id, resume, srcName: sources[sIdx].name, allSources: sources, srcIdx: sIdx });
+        toast('接着上次看：' + fmtTime(resume.pos));
+      }, 60);
+    }
+  }
 }
 
 // ---------- player ----------
@@ -941,27 +1292,225 @@ function renderDetail(site, v, fallbackName, id) {
 //  · 单击画面 = 暂停/恢复；不再有常驻的中央播放按钮（仅暂停/恢复时短暂显示图标）
 //  · 双击画面 = 全屏
 //  · 独立按钮：全屏 / 小窗(画中画) / 弹幕开关 / 系统播放器
+// ---- v1.16：跳过片头 / 片尾自动下一集 -----------------------------------
+// ---- v1.20：每部剧独立的片头 / 片尾跳过设置 --------------------------------
+// 诉求：不同片子片头片尾长度差很多（网剧 90s、老片 5s、短剧几乎没有），
+// 全局一个数不现实 → 按「剧名」单独存一份覆盖值，播放中随时可改、立即生效。
+// 优先级：单片覆盖 > 全局设置 > 内置默认。null 表示"该项不覆盖，沿用全局"。
+const SKIP_PROFILE_KEY = 'ms_skip_profiles';
+function getSkipProfiles() { return loadLS(SKIP_PROFILE_KEY, {}) || {}; }
+function currentSkipTitle() {
+  const cp = state.currentPlay;
+  return cp && cp.title ? String(cp.title) : '';
+}
+function getSkipProfile(title) {
+  const m = getSkipProfiles();
+  return m[String(title || '')] || null;
+}
+function setSkipProfile(title, patch) {
+  const t = String(title || '');
+  if (!t) return;
+  const m = getSkipProfiles();
+  const cur = m[t] || {};
+  m[t] = {
+    intro: patch && patch.intro !== undefined ? patch.intro : (cur.intro !== undefined ? cur.intro : null),
+    outro: patch && patch.outro !== undefined ? patch.outro : (cur.outro !== undefined ? cur.outro : null),
+    auto: patch && patch.auto !== undefined ? patch.auto : (cur.auto !== undefined ? cur.auto : null),
+  };
+  saveLS(SKIP_PROFILE_KEY, m);
+}
+function clearSkipProfile(title) {
+  const m = getSkipProfiles();
+  delete m[String(title || '')];
+  saveLS(SKIP_PROFILE_KEY, m);
+}
+
+// 设置项：skipIntro（片头秒数，0=关闭，默认 90）、skipOutro（片尾秒数，0=关闭，默认 120）
+// 只影响点播；历史进度写入仍记录真实时间点，续播时按用户设置重新判定。
+function getSkipSettings() {
+  const s = state.settings || {};
+  const prof = getSkipProfile(currentSkipTitle());
+  const introRaw = prof && prof.intro != null ? prof.intro : (s.skipIntro != null ? s.skipIntro : 90);
+  const outroRaw = prof && prof.outro != null ? prof.outro : (s.skipOutro != null ? s.skipOutro : 120);
+  const intro = Math.max(0, Number(introRaw) || 0);
+  const outro = Math.max(0, Number(outroRaw) || 0);
+  const auto = prof && prof.auto != null ? !!prof.auto : (s.skipOutroAuto !== false);
+  return { intro, outro, auto };
+}
+// v1.19：片尾自适应。固定 120s 对 3~10 分钟的短剧太长，会提前一整段切走。
+// 规则：取「用户设置的秒数」「时长的 8%（至少 15s）」「时长的 30%」三者最小值。
+//  - 45 分钟长剧：min(120, 216, 810) = 120，保持原行为；
+//  - 10 分钟：min(120, 48, 180) = 48s；
+//  - 3 分钟短剧：min(120, 15, 54) = 15s，不再一口气跳掉 2/3 集。
+// 用户在设置里关掉「片尾自适应」(skipOutroAuto=false) 时回退到固定值。
+function effectiveOutro(duration) {
+  const { outro, auto } = getSkipSettings();
+  if (!outro || !isFinite(duration) || duration <= 0) return outro;
+  if (!auto) return outro;
+  const byRatio = Math.max(15, Math.floor(duration * 0.08));
+  const byCap = Math.floor(duration * 0.3);
+  return Math.max(0, Math.min(outro, byRatio, byCap));
+}
+function resetSkipState() {
+  state.skipIntroShown = false;   // 当前集是否已显示过"跳过片头"按钮
+  state.outroFired = false;       // 当前集是否已触发过片尾下一集
+  const b = $('#btnSkipIntro');
+  if (b) b.classList.add('hidden');
+}
+function applySkipIntro() {
+  const v = artVideo();
+  const { intro } = getSkipSettings();
+  if (!v || !intro) return;
+  try { v.currentTime = intro; } catch (e) {}
+  if (state.currentPlay) state.currentPlay.lastPos = intro;
+  const b = $('#btnSkipIntro');
+  if (b) b.classList.add('hidden');
+  state.skipIntroShown = true;
+  toast('已跳过片头 ' + intro + ' 秒');
+}
+// 在 timeupdate 里调用：控制"跳过片头"按钮显隐 + 片尾自动下一集
+function handleSkipOnTimeUpdate(v) {
+  const { intro } = getSkipSettings();
+  const cur = v.currentTime || 0;
+  const dur = v.duration || 0;
+  const outro = effectiveOutro(dur);   // v1.19：短剧不再固定跳 120 秒
+  // 片头：开局 intro 秒内显示跳过按钮（只显示一次窗口期）
+  const skipBtn = $('#btnSkipIntro');
+  if (skipBtn) {
+    if (intro > 0 && cur < intro && dur > intro) skipBtn.classList.remove('hidden');
+    else skipBtn.classList.add('hidden');
+  }
+  // 片尾：剩余时间 <= outro 且未触发过 → 自动下一集
+  if (outro > 0 && dur > 0 && !state.outroFired && dur - cur <= outro && cur > dur * 0.4) {
+    state.outroFired = true;
+    const cp = state.currentPlay;
+    if (cp && cp.episodes && cp.idx < cp.episodes.length - 1) {
+      toast('片尾，自动播放下一集');
+      switchEpisode(cp.idx + 1);
+    }
+  }
+}
+
+// v1.20：跳过设置面板 —— 按「当前这一部」设定，播放中随时可改、立即生效。
+function updateSkipCfgButton() {
+  const b = $('#btnSkipCfg');
+  if (!b) return;
+  const eff = getSkipSettings();
+  const prof = getSkipProfile(currentSkipTitle());
+  b.textContent = (prof ? '✎' : '') + '⏱';
+  b.title = (prof ? '本片已单独设定' : '跳过设置（当前沿用全局）')
+    + '：片头 ' + eff.intro + 's / 片尾 ' + eff.outro + 's' + (eff.auto ? '（自适应开）' : '');
+}
+function openSkipCfg() {
+  const cp = state.currentPlay;
+  if (!cp || !cp.title) { toast('请先播放一部剧，再设置跳过时间'); return; }
+  const eff = getSkipSettings();
+  const t = $('#skipCfgTitle');
+  if (t) t.textContent = cp.title + (cp.epName ? ' · ' + cp.epName : '');
+  const i1 = $('#skipCfgIntro'), i2 = $('#skipCfgOutro'), a = $('#skipCfgAuto');
+  if (i1) i1.value = eff.intro;
+  if (i2) i2.value = eff.outro;
+  if (a) a.checked = eff.auto !== false;
+  const d = $('#skipCfgDialog');
+  if (d) d.classList.remove('hidden');
+}
+function applySkipCfg() {
+  const title = currentSkipTitle();
+  if (!title) return;
+  const intro = Math.min(600, Math.max(0, parseInt($('#skipCfgIntro').value, 10) || 0));
+  const outro = Math.min(600, Math.max(0, parseInt($('#skipCfgOutro').value, 10) || 0));
+  const auto = !!$('#skipCfgAuto').checked;
+  setSkipProfile(title, { intro: intro, outro: outro, auto: auto });
+  const d = $('#skipCfgDialog');
+  if (d) d.classList.add('hidden');
+  resetSkipState();          // 片头按钮按新值重新判定
+  updateSkipCfgButton();
+  toast('已按本片设定：片头 ' + intro + ' 秒 / 片尾 ' + outro + ' 秒');
+}
+function resetSkipCfg() {
+  clearSkipProfile(currentSkipTitle());
+  const d = $('#skipCfgDialog');
+  if (d) d.classList.add('hidden');
+  resetSkipState();
+  updateSkipCfgButton();
+  toast('已恢复全局跳过设置');
+}
+
+// v1.16：切换集——episodeList 点击、上一集/下一集按钮、片尾自动播下一集都走这里
+function switchEpisode(i) {
+  const cp = state.currentPlay;
+  if (!cp || !cp.episodes) return false;
+  const eps = cp.episodes;
+  if (i < 0 || i >= eps.length) return false;
+  const old = cp.idx;
+  cp.idx = i;
+  cp.epIdx = i;
+  cp.epName = eps[i] ? eps[i].name : '';
+  cp.lastPos = 0;                       // 切集清零，不把上一集进度带过去
+  cp.resume = null;                     // 消费掉续播位点
+  cp.triedSrc = new Set();
+  if (cp.srcIdx != null) cp.triedSrc.add(cp.srcIdx);
+  // 高亮选集
+  const list = $('#episodeList');
+  if (list) {
+    $$('.ep', list).forEach((x) => x.classList.toggle('active', +x.dataset.i === i));
+    const act = list.querySelector('.ep.active');
+    if (act && act.scrollIntoView) { try { act.scrollIntoView({ block: 'nearest' }); } catch (e) {} }
+  }
+  const title = cp.title;
+  $('#playerTitle').textContent = title + (eps.length > 1 ? ' · ' + (eps[i] ? eps[i].name : '') : '');
+  updateEpButtons();
+  // 片头跳过状态复位
+  resetSkipState();
+  playEpisode(eps[i], title);
+  return true;
+}
+
+function updateEpButtons() {
+  const cp = state.currentPlay;
+  const prev = $('#btnPrevEp'), next = $('#btnNextEp');
+  if (prev) prev.disabled = !cp || !cp.episodes || cp.idx <= 0;
+  if (next) next.disabled = !cp || !cp.episodes || cp.idx >= cp.episodes.length - 1;
+}
+
 function openPlayer(title, episodes, idx, meta) {
   state.currentPlay = { title, episodes, idx };
+  // v1.14：点播自动换线所需上下文——全部线路 + 当前线路下标 + 当前集信息。
+  // allSources 形如 [{name, eps:[{name,url}]}]，由 renderDetail 传入；
+  // 没有时（老调用/测试桩）保持 null，vodAutoNextLine 会安全返回 false。
+  if (meta && Array.isArray(meta.allSources)) {
+    state.currentPlay.allSources = meta.allSources;
+    state.currentPlay.srcIdx = meta.srcIdx || 0;
+    state.currentPlay.triedSrc = new Set();
+  }
   $('#player').classList.remove('hidden');
   $('#playerTitle').textContent = title + (episodes.length > 1 ? ' · ' + (episodes[idx] ? episodes[idx].name : '') : '');
   const list = $('#episodeList');
   list.innerHTML = episodes.map((e, i) => '<div class="ep' + (i === idx ? ' active' : '') + '" data-i="' + i + '">' + esc(e.name) + '</div>').join('');
   $('#episodeCount').textContent = '(' + episodes.length + ')';
-  $$('.ep', list).forEach((el) => el.onclick = () => {
-    $$('.ep', list).forEach((x) => x.classList.remove('active'));
-    el.classList.add('active');
-    idx = +el.dataset.i;
-    if (state.currentPlay) state.currentPlay.idx = idx;
-    $('#playerTitle').textContent = title + ' · ' + (episodes[idx] ? episodes[idx].name : '');
-    playEpisode(episodes[idx], title);
-  });
+  $$('.ep', list).forEach((el) => el.onclick = () => switchEpisode(+el.dataset.i));
+  // v1.16：右下角上下集按钮
+  const bp = $('#btnPrevEp'), bn = $('#btnNextEp');
+  if (bp) bp.onclick = () => switchEpisode(state.currentPlay.idx - 1);
+  if (bn) bn.onclick = () => switchEpisode(state.currentPlay.idx + 1);
+  const bskip = $('#btnSkipIntro');
+  if (bskip) bskip.onclick = applySkipIntro;
+  updateEpButtons();
   $('#btnExternal').onclick = () => {
     const ep = episodes[state.currentPlay ? state.currentPlay.idx : idx];
     if (!ep) return;
     MS.openWithPlayer(ep.url, title + '_' + ep.name).then((r) => toast(r && r.error ? '调用失败' : '已用系统播放器打开'));
   };
   syncDanmakuButton();
+  // v1.14：续播位点随 meta 传入（只在从历史进入时有值），播完自动消费
+  const resume = meta && meta.resume;
+  state.currentPlay.resume = resume || null;
+  if (meta && meta.srcName) state.currentPlay.srcName = meta.srcName;
+  state.currentPlay.epIdx = idx;
+  state.currentPlay.epName = episodes[idx] ? episodes[idx].name : '';
+  state.currentPlay.lastPos = 0;
+  resetSkipState();
+  updateSkipCfgButton();   // v1.20：切到新片时刷新「跳过设置」按钮状态
   playEpisode(episodes[idx], title);
 }
 
@@ -1013,20 +1562,135 @@ function hlsFastConfig(extra) {
 // 这样换播放器时业务代码不必散落改动。
 function artVideo() { return state.art && state.art.video ? state.art.video : null; }
 
-// v1.13：移植 TVBox Desktop 的 makeM3u8Loader —— ArtPlayer customType 回调，
-// 签名 (video, url, art)（见 artplayer 源码 i.call(t, r, a, t)）。
-// 相对 MediaShell 原来的 hlsFastConfig，absorb 了四个实战优化：
-//  1. abrEwmaDefaultEstimate=4e6：默认 500kbps 会让多档直播从最低档起播、糊好几秒；
-//  2. MANIFEST_PARSED 时按 height*1e6+bitrate 手动选最高档 nextLevel，起播即高清；
-//  3. fatal 错误分级恢复（网络 startLoad / 媒体 recoverMediaError），最多 2 次；
-//  4. xhrSetup 注入 Referer，应对采集站防盗链。
-// 与原有「大缓冲抗抖动」策略融合：保留 maxBufferLength 24 / maxMaxBufferLength 60，
-// 但关掉 capLevelToPlayerSize，否则第 2 条选档会被播放器尺寸压回去。
+// ---- v1.19：音量 / 静音 / 倍速记忆 ----------------------------------------
+// ArtPlayer 自带设置菜单能调音量与倍速，但它不跨「播放实例 + 应用重启」稳定记住。
+// 这里在 <video> 层统一记录：用户经 ArtPlayer 控制栏或旧控制条调整都会触发
+// volumechange / ratechange，节流后落本地；新建播放器时先恢复再交给用户。
+const PLAY_PREFS_KEY = 'ms_play_prefs';
+function getPlayPrefs() {
+  const d = loadLS(PLAY_PREFS_KEY, {}) || {};
+  let volume = Number(d.volume);
+  if (!isFinite(volume) || volume < 0 || volume > 1) volume = 1;
+  let rate = Number(d.rate);
+  if (!isFinite(rate) || rate < 0.25 || rate > 4) rate = 1;
+  return { volume: volume, muted: !!d.muted, rate: rate };
+}
+function savePlayPrefs(patch) {
+  const cur = getPlayPrefs();
+  saveLS(PLAY_PREFS_KEY, Object.assign(cur, patch || {}));
+}
+function applyPlayPrefs(v) {
+  if (!v) return;
+  const p = getPlayPrefs();
+  try { v.volume = p.volume; } catch (e) {}
+  try { v.muted = p.muted; } catch (e) {}
+  try { v.playbackRate = p.rate; } catch (e) {}
+}
+// 绑定记忆监听。用 trailing 节流：连续拖动音量条时合并成一次写，
+// 最后一次调整也不会丢。返回解绑函数，切实例时若需要可主动清理。
+function bindPlayPrefsRecorder(v) {
+  if (!v) return () => {};
+  let timer = null;
+  const rec = () => {
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      savePlayPrefs({ volume: v.volume, muted: v.muted, rate: v.playbackRate });
+    }, 250);
+  };
+  v.addEventListener('volumechange', rec);
+  v.addEventListener('ratechange', rec);
+  return () => { if (timer) { clearTimeout(timer); timer = null; } };
+}
+
+// ---- v1.19：缓冲状态提示 --------------------------------------------------
+// 采集站 HLS 经常「能初始化但拉不动分片」，原先只有一个静态文案，用户分不清
+// 是卡住还是没开始播。这里在等待数据 300ms 后显示 spinner，恢复播放立即消失。
+// 延迟显示是为了过滤切集/seek 时那一两帧的正常 buffering，避免疯狂闪烁。
+function showBuffering(on) {
+  const el = $('#playerBuffering');
+  if (!el) return;
+  if (on) el.classList.remove('hidden');
+  else el.classList.add('hidden');
+}
+function bindBufferingHint(v, artInst) {
+  if (!v) return;
+  let timer = null;
+  const show = () => {
+    if (state.art !== artInst || timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (state.art === artInst) showBuffering(true);
+    }, 300);
+  };
+  const hide = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    showBuffering(false);
+  };
+  v.addEventListener('waiting', show);
+  v.addEventListener('stalled', show);
+  v.addEventListener('playing', hide);
+  v.addEventListener('canplay', hide);
+  v.addEventListener('seeked', hide);
+}
+
+// v1.18：给 ArtPlayer 设置面板注册 HLS 画质选择器。
+// 参考 ArtPlayer 官方 artplayer-plugin-hls-control 的 selector 结构，但这里只做最小实现，
+// 不额外引入插件文件；档位来自实际 hls.levels，用户可随时切回「自动」交给 ABR。
+function installHlsQualitySetting(art, hls) {
+  if (!art || !art.setting || typeof art.setting.update !== 'function') return;
+  if (!hls || !hls.levels || hls.levels.length < 2) return;
+  const seen = new Set();
+  // 按实际码率/分辨率降序，不按 manifest 里的下标（采集站档位顺序经常是乱的）。
+  const ranked = hls.levels.map((lv, i) => ({ lv, i })).sort((a, b) => {
+    const sa = (a.lv.bitrate || 0) + (a.lv.height || 0) * 1e6;
+    const sb = (b.lv.bitrate || 0) + (b.lv.height || 0) * 1e6;
+    return sb - sa;
+  });
+  const selector = [];
+  ranked.forEach(({ lv, i }) => {
+    const h = lv.height || Math.round((lv.bitrate || 0) / 1e6);
+    const html = h ? h + 'P' : ('档位' + (i + 1));
+    if (seen.has(html)) return;
+    seen.add(html);
+    selector.push({ html: html, value: i, default: hls.currentLevel === i });
+  });
+  selector.push({ html: '自动', value: -1, default: hls.currentLevel === -1 });
+  const onSelect = (item) => {
+    try { hls.currentLevel = item.value; } catch (e) {}
+    if (art.notice) art.notice.show = '画质: ' + item.html;
+    return item.html;
+  };
+  const doUpdate = () => {
+    try {
+      const lv = hls.levels[hls.currentLevel];
+      art.setting.update({
+        name: 'ms-quality',
+        html: '画质',
+        tooltip: hls.currentLevel === -1 || !lv ? '自动' : (lv.height ? lv.height + 'P' : '自动'),
+        width: 180,
+        selector: selector,
+        onSelect: onSelect,
+      });
+    } catch (e) {
+      if (!art._msQualityRetried) { art._msQualityRetried = true; setTimeout(doUpdate, 300); }
+    }
+  };
+  doUpdate();
+}
+
+// v1.13 / v1.18：makeM3u8Loader —— ArtPlayer customType 回调 (video, url, art)。
+// v1.18 调整：不再 MANIFEST_PARSED 强制最高码率（弱网易卡），改为：
+//  1. abrEwmaDefaultEstimate=4e6 只作为起播估计，后续交给 hls.js ABR 自动升降档；
+//  2. 保留大缓冲（24/60s）+ 低延迟关闭，抗采集站抖动；
+//  3. MANIFEST_PARSED 时给设置面板注册「画质」选择器（自动/各档）；
+//  4. fatal 错误分级恢复（startLoad / recoverMediaError），最多 2 次，再失败换线；
+//  5. xhrSetup 注入 Referer（v1.18 修通生产者），应对采集站防盗链。
 function makeM3u8Loader(video, url, art) {
   const msg = $('#playerMsg');
   const cfg = hlsFastConfig({
     abrEwmaDefaultEstimate: 4e6,
-    capLevelToPlayerSize: false,
+    startLevel: -1,
   });
   if (state.currentPlay && state.currentPlay.referer) {
     const ref = state.currentPlay.referer;
@@ -1040,15 +1704,7 @@ function makeM3u8Loader(video, url, art) {
   }
   let recovered = 0;
   hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-    const levels = hls.levels || [];
-    if (levels.length > 1) {
-      let best = 0, bestScore = -1;
-      levels.forEach((lv, i) => {
-        const score = (lv.height || 0) * 1e6 + (lv.bitrate || 0);
-        if (score > bestScore) { bestScore = score; best = i; }
-      });
-      hls.nextLevel = best;
-    }
+    installHlsQualitySetting(art, hls);
   });
   hls.on(window.Hls.Events.ERROR, (_e, data) => {
     if (!data || !data.fatal) return;
@@ -1058,9 +1714,12 @@ function makeM3u8Loader(video, url, art) {
     if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && recovered < 2) {
       recovered++; hls.recoverMediaError(); return;
     }
-    if (msg) {
-      msg.textContent = '播放出错（' + data.type + '）。可点右上角「系统播放器」重试。';
-      msg.classList.remove('hidden');
+    // v1.14：本地恢复 2 次仍失败 → 尝试其它线路的同一集；无其它线路才提示错误
+    if (!vodAutoNextLine()) {
+      if (msg) {
+        msg.textContent = '播放出错（' + data.type + '）。可点右上角「系统播放器」重试。';
+        msg.classList.remove('hidden');
+      }
     }
   });
   hls.loadSource(url);
@@ -1074,25 +1733,199 @@ function makeM3u8Loader(video, url, art) {
   }
 }
 
+// v1.18：点播 FLV 走 mpegts.js（MSE），不塞给原生 <video>。
+// mpegts.js 只在遇到 FLV 时懒加载，首屏体积不受影响；失败先换线，没线可换再交给系统播放器。
+function makeFlvLoader(video, url, art) {
+  const msg = $('#playerMsg');
+  const M = window.mpegts;
+  const cp = state.currentPlay;
+  const title = cp && cp.title ? cp.title : '视频';
+  if (!M || !M.createPlayer) {
+    fallbackToExternalPlayer(url, title, 'FLV 播放组件未加载');
+    return;
+  }
+  let player;
+  try {
+    player = M.createPlayer({ type: 'flv', url, isLive: false, lazyLoad: false, enableWorker: false });
+    player.attachMediaElement(video);
+    player.load();
+    const p = player.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (e) {
+    fallbackToExternalPlayer(url, title, 'FLV 初始化失败');
+    return;
+  }
+  state.artFlv = player;
+  if (M.Events && M.Events.ERROR) {
+    player.on(M.Events.ERROR, () => {
+      if (state.artFlv !== player) return;
+      try { player.pause(); } catch (e) {}
+      if (!vodAutoNextLine()) fallbackToExternalPlayer(url, title, 'FLV 播放失败');
+    });
+  }
+  if (art && art.once) {
+    art.once('destroy', () => {
+      try { player.destroy(); } catch (e) {}
+      if (state.artFlv === player) state.artFlv = null;
+    });
+  }
+}
+
+// v1.18：内置播放器都搞不定时的兜底——调用本机 mpv/VLC/PotPlayer。
+function fallbackToExternalPlayer(url, title, why) {
+  const cp = state.currentPlay;
+  const name = (cp && cp.epName) ? ('_' + cp.epName) : '';
+  const msg = $('#playerMsg');
+  if (msg) {
+    msg.textContent = (why || '当前格式内置播放器不支持') + '，正在用系统播放器打开…';
+    msg.classList.remove('hidden');
+  }
+  if (!MS || !MS.openWithPlayer) return;
+  MS.openWithPlayer(url, String(title || '视频') + name).then((r) => {
+    if (msg) msg.textContent = (r && r.error) ? ('系统播放器打开失败：' + r.error) : '已用系统播放器打开';
+  }).catch(() => {
+    if (msg) msg.textContent = '系统播放器打开失败';
+  });
+}
+
 // 销毁当前 ArtPlayer 实例（切集/切源/关播放器都走这里）
 function destroyArt() {
+  if (state._prefsUnbind) { try { state._prefsUnbind(); } catch (e) {} state._prefsUnbind = null; }
+  showBuffering(false);   // v1.19：销毁播放器时不能留下"缓冲中"遮罩
   if (state.artHls) { try { state.artHls.destroy(); } catch (e) {} state.artHls = null; }
+  if (state.artFlv) { try { state.artFlv.destroy(); } catch (e) {} state.artFlv = null; }
   if (state.art) { try { state.art.destroy(false); } catch (e) {} state.art = null; }
   if (state.playerHls) { try { state.playerHls.destroy(); } catch (e) {} state.playerHls = null; }
 }
 
+// v1.18：线路粒度健康缓存（与 v1.17 站点级 BENCH 分开，粒度不同）。
+// 成功 30min、失败 10min；只按「片名 + 线路名」记，换集仍复用同一条线路的判断。
+const VOD_LINE_TTL_OK = 30 * 60 * 1000;
+const VOD_LINE_TTL_BAD = 10 * 60 * 1000;
+function vodLineKey(title, srcName) { return String(title || '') + '|' + String(srcName || ''); }
+function vodLineHealth() { return loadLS('ms_vod_line_health', {}); }
+function vodLineMark(title, srcName, ok) {
+  const key = vodLineKey(title, srcName);
+  if (!key || key === '|') return;
+  const map = vodLineHealth();
+  map[key] = { ok: !!ok, at: Date.now() };
+  saveLS('ms_vod_line_health', map);
+}
+function vodLineScore(title, srcName) {
+  const rec = vodLineHealth()[vodLineKey(title, srcName)];
+  if (!rec || !rec.at) return 0;
+  const ttl = rec.ok ? VOD_LINE_TTL_OK : VOD_LINE_TTL_BAD;
+  if (Date.now() - rec.at > ttl) return 0;
+  return rec.ok ? 1 : -1;
+}
+
+// v1.14 / v1.18：点播失效自动换线 —— 当前线路播放失败时，切到其它线路的「同一集」重试。
+// v1.18：先按线路健康度排序（健康 > 未知 > 曾失败），不再无脑从线路1顺序试。
+// 返回 true 表示已发起换线（调用方不要再显示错误提示）；false 表示没有其它线路可试。
+function vodAutoNextLine() {
+  const cp = state.currentPlay;
+  if (!cp || !Array.isArray(cp.allSources) || cp.allSources.length < 2) return false;
+  const tried = cp.triedSrc || (cp.triedSrc = new Set());
+  const badIdx = cp.srcIdx || 0;
+  tried.add(badIdx);
+  const badSrc = cp.allSources[badIdx] || {};
+  vodLineMark(cp.title, badSrc.name || badSrc, false);
+  const epName = cp.epName;
+  const order = cp.allSources.map((s, i) => i).filter((i) => !tried.has(i));
+  order.sort((a, b) => {
+    const sa = vodLineScore(cp.title, cp.allSources[a].name);
+    const sb = vodLineScore(cp.title, cp.allSources[b].name);
+    return sb - sa;
+  });
+  if (!order.length) return false;
+  const next = order[0];
+  const src = cp.allSources[next];
+  // 按集名匹配同一集，匹配不到就用对应下标的集，再不行用第一集
+  let ep = null;
+  if (epName && src.eps) ep = src.eps.find((e) => e.name === epName);
+  if (!ep && src.eps && cp.epIdx != null) ep = src.eps[Math.min(cp.epIdx, src.eps.length - 1)];
+  if (!ep && src.eps) ep = src.eps[0];
+  if (!ep || !ep.url) return false;
+  cp.srcIdx = next;
+  cp.srcName = src.name || ('线路' + (next + 1));
+  const msg = $('#playerMsg');
+  if (msg) { msg.textContent = '线路播放失败，自动切到「' + cp.srcName + '」…'; msg.classList.remove('hidden'); }
+  // 换线后保留续播位点（从失败处接着试），但不再重复提示
+  const resume = cp.resume ? cp.resume : null;
+  const prevPos = cp.lastPos;
+  if (prevPos > 0) cp.resume = { pos: prevPos, ep: epName };
+  // 用完整线路重新开播：更新标题里的线路名、episode 列表指向新线路
+  cp.episodes = src.eps;
+  cp.idx = src.eps.indexOf(ep);
+  if (cp.idx < 0) cp.idx = 0;
+  // 同步集名/集号：否则连续换线时 epName 还是旧的，下一跳又按错集匹配
+  cp.epIdx = cp.idx;
+  cp.epName = ep.name;
+  const title = cp.title;
+  const list = $('#episodeList');
+  if (list) {
+    list.innerHTML = src.eps.map((e, i) => '<div class="ep' + (i === cp.idx ? ' active' : '') + '" data-i="' + i + '">' + esc(e.name) + '</div>').join('');
+    $$('.ep', list).forEach((el) => el.onclick = () => {
+      $$('.ep', list).forEach((x) => x.classList.remove('active'));
+      el.classList.add('active');
+      cp.idx = +el.dataset.i;
+      $('#playerTitle').textContent = title + ' · ' + (src.eps[cp.idx] ? src.eps[cp.idx].name : '');
+      playEpisode(src.eps[cp.idx], title);
+    });
+  }
+  $('#playerTitle').textContent = title + ' · ' + src.name + ' · ' + ep.name;
+  playEpisode(ep, title);
+  return true;
+}
+
 function playEpisode(ep, title) {
   if (!ep || !ep.url) return;
-  const msg = $('#playerMsg');
-  msg.classList.add('hidden');
-  destroyArt();
-  danmakuStop();
   const url = ep.url;
-  // 记录当前源，弹幕开关按源记忆状态
+  // 记录当前源/集信息——业务状态不依赖播放器 UI 库是否加载完成
   state.currentPlay = state.currentPlay || {};
   state.currentPlay.source = url;
   state.currentPlay.title = title;
   state.currentPlay.referer = ep.referer || '';
+  const isFlv = isFlvUrl(url);
+  // v1.16：播放器库改为异步加载。若尚未就绪，等待加载完成后重试一次。
+  // v1.18：FLV 不依赖 hls.js，只有非 FLV 才要求 Hls 就绪。
+  // 用 _playPending 标记防止重复触发（切集/换线可能并发调用）。
+  if (!window.Artplayer || (!isFlv && !window.Hls)) {
+    const ensure = window.__ensurePlayerLibs;
+    if (ensure && !state._playPending) {
+      state._playPending = true;
+      const msg0 = $('#playerMsg');
+      if (msg0) { msg0.textContent = '播放器组件加载中…'; msg0.classList.remove('hidden'); }
+      ensure().then((ok) => {
+        state._playPending = false;
+        if (window.Artplayer && (isFlv || window.Hls)) playEpisode(ep, title);
+        else if (msg0) {
+          msg0.textContent = ok ? '播放器组件初始化失败，请重启应用' : '播放器组件加载失败，请检查 vendor 目录';
+          msg0.classList.remove('hidden');
+        }
+      });
+    }
+    return;
+  }
+  // v1.18：mpegts.js 只在 FLV 时加载，避免拖慢首屏（v1.16 刚做过 idle 优化）。
+  if (isFlv && !window.mpegts) {
+    const ensureFlv = window.__ensureFlvLibs;
+    if (ensureFlv && !state._flvPending) {
+      state._flvPending = true;
+      const msg1 = $('#playerMsg');
+      if (msg1) { msg1.textContent = 'FLV 播放组件加载中…'; msg1.classList.remove('hidden'); }
+      ensureFlv().then((ok) => {
+        state._flvPending = false;
+        if (window.mpegts) playEpisode(ep, title);
+        else fallbackToExternalPlayer(url, title, 'FLV 组件加载失败');
+      });
+    }
+    return;
+  }
+  const msg = $('#playerMsg');
+  msg.classList.add('hidden');
+  destroyArt();
+  danmakuStop();
   const isHls = /\.m3u8?(\?|$)/i.test(url);
   if (!isHls && !/^https?:\/\//i.test(url)) {
     msg.textContent = '无法识别的播放地址：' + url.slice(0, 80);
@@ -1121,7 +1954,10 @@ function playEpisode(ep, title) {
         } },
     ],
   };
-  if (isHls) {
+  if (isFlv) {
+    opts.type = 'flv';
+    opts.customType = { flv: makeFlvLoader };
+  } else if (isHls) {
     opts.type = 'm3u8';
     opts.customType = { m3u8: makeM3u8Loader };
   }
@@ -1130,17 +1966,71 @@ function playEpisode(ep, title) {
   } catch (e) {
     msg.textContent = '播放器初始化失败：' + (e && e.message || e);
     msg.classList.remove('hidden');
+    if (isFlv) fallbackToExternalPlayer(url, title, '播放器初始化失败');
     return;
+  }
+  const artInst = state.art;
+  // v1.14：真·续播——播放器就绪后一次性跳到上次时间点。
+  // 用 ArtPlayer 的 ready 事件；若播放器已就绪则直接 seek。seek 后清空位点，
+  // 避免切集/换线时又把旧进度套到新片上。
+  const resume = state.currentPlay && state.currentPlay.resume;
+  if (resume && resume.pos > 0) {
+    state.currentPlay.resume = null;
+    let tries = 0;
+    const doSeek = () => {
+      const v = artVideo();
+      // HLS 要等 manifest + 首片解析完才有 duration，固定延时不可靠 → 轮询到拿到为止（最多 3s）
+      if (!v || !isFinite(v.duration) || v.duration <= 0) {
+        if (++tries < 12) setTimeout(doSeek, 250);
+        return false;
+      }
+      const target = Math.min(resume.pos, Math.max(0, v.duration - 2));
+      try { v.currentTime = target; return true; } catch (e) { return false; }
+    };
+    setTimeout(doSeek, 120);
   }
   // ArtPlayer 自带控制栏，绑定一次业务事件（进度写历史 / 弹幕按钮状态）
   const video = artVideo();
+  // v1.19：恢复上次音量/静音/倍速，再挂记忆监听（先恢复后绑定，避免把恢复值当用户操作重复写）。
+  applyPlayPrefs(video);
+  state._prefsUnbind = bindPlayPrefsRecorder(video);
+  bindBufferingHint(video, artInst);
+  showBuffering(false);   // 切集/换线时清掉上一集残留的缓冲遮罩
+  // v1.18：稳定播放 2.5s 才把该线路记为健康，避免“能初始化但马上失败”被误记成功。
+  if (video) {
+    let markedHealthy = false;
+    video.addEventListener('playing', () => {
+      if (markedHealthy) return;
+      markedHealthy = true;
+      setTimeout(() => {
+        if (state.art !== artInst) return;
+        const cp = state.currentPlay;
+        if (cp) vodLineMark(cp.title, cp.srcName || ((cp.allSources || [])[cp.srcIdx || 0] || {}).name, true);
+      }, 2500);
+    });
+  }
   if (video) video.addEventListener('timeupdate', () => {
+    // v1.16：跳过片头按钮显隐 + 片尾自动下一集
+    handleSkipOnTimeUpdate(video);
     const now = Date.now();
     if (now - (video._lastProg || 0) > 5000) {
       video._lastProg = now;
       const epName = state.currentPlay && state.currentPlay.episodes && state.currentPlay.idx != null
         ? (state.currentPlay.episodes[state.currentPlay.idx] || {}).name : '';
+      if (state.currentPlay) state.currentPlay.lastPos = video.currentTime;
       updateHistoryProgress(state.currentPlay && state.currentPlay.title, video.currentTime, epName);
+    }
+  });
+  // v1.14 / v1.18：非 HLS 直链加载失败时也自动换线；HLS 走 makeM3u8Loader，FLV 走 makeFlvLoader。
+  // data.error 只触发一次即换线，避免同一条线路反复 error 形成循环。
+  if (video && !isHls && !isFlv) video.addEventListener('error', () => {
+    if (video._vodSwitching) return;
+    video._vodSwitching = true;
+    if (!vodAutoNextLine()) {
+      if (msg) {
+        msg.textContent = '播放地址加载失败。可点右上角「系统播放器」重试，或到详情页换一条线路。';
+        msg.classList.remove('hidden');
+      }
     }
   });
 }
@@ -1347,7 +2237,7 @@ async function doSearch(kw) {
 
   // 参与搜索的站点：当前站优先 + 其余 CMS 站，按 api 去重（虎牙采集/虎牙HLS 同 api 只搜一次）
   const seenApi = {};
-  const sites = [];
+  let sites = [];
   const addSite = (s) => {
     if (!s || !isCMS(s)) return;
     const api = apiBase(s);
@@ -1359,30 +2249,48 @@ async function doSearch(kw) {
   (state.sites || []).forEach(addSite);
   if (!sites.length) { toast('请先导入 CMS 采集站配置'); return; }
 
-  // 并发搜索，单个 Promise 内部吞掉异常，保证 Promise.all 一定 resolve
-  const jobs = sites.map((s) =>
-    cmsGet(join(apiBase(s), { ac: 'videolist', wd: kw, pg: 1 }), 8000)
-      .then((d) => ({ site: s, list: Array.isArray(d.list) ? d.list : [] }))
-      .catch(() => ({ site: s, list: [] })));
-  const all = await Promise.race([
-    Promise.all(jobs),
-    new Promise((r) => setTimeout(() => r(null), 12000)),
-  ]);
+  // v1.17：先剔除处于休息期的失败源；若全部在休息则全用（宁可慢答不要无答）
+  const allSites = sites;
+  sites = benchActive(sites, 'search');
+  const skipped = allSites.length - sites.length;   // 休息中、本轮跳过的站数
 
-  const box = $('#searchList');
-  if (!box) return;  // 搜索期间用户切走了视图
-  if (!all) {
-    box.innerHTML = '<div class="empty">搜索超时（' + sites.length + ' 个站点均未及时响应），请稍后重试</div>';
-    $('.section-title small').textContent = '超时';
-    return;
-  }
-
-  // 汇总去重：按 vod_id + vod_name，先到的站（当前站优先）胜出
+  // v1.14：渐进式聚合搜索 —— 每完成一个站就合并渲染，不等最慢的站。
+  // 实测：5 站并发搜索，2 站挂起 12s 超时，但其余 3 站 46ms~2.7s 就返回了；
+  // 旧版 Promise.all 要等满 12.6s 才显示结果，用户一直盯着转圈。
+  // 改为「谁先回先用、边搜边显示」：首站返回通常 <1s 就能看到海报。
+  const myToken = ++doSearch._token;
+  const done = new Set();
   const seenVod = {};
   const merged = [];
   let okSites = 0;
-  all.forEach(({ site, list }) => {
-    if (list.length) okSites++;
+  const failedSites = new Set();
+
+  const render = (final) => {
+    // 用户已改关键词 / 切走视图 → 丢弃旧结果，避免回写覆盖
+    if (myToken !== doSearch._token) return;
+    const box = $('#searchList');
+    if (!box) return;
+    if (!merged.length) {
+      if (!final) {
+        box.innerHTML = '<div class="empty"><span class="spinner"></span>正在搜索 ' + sites.length + ' 个站点…</div>';
+      } else {
+        box.innerHTML = '<div class="empty">已搜索 ' + done.size + ' 个站点，未找到「' + esc(kw) + '」相关资源<br><span class="muted">换个关键词试试，或稍后再搜</span></div>';
+      }
+      $('.section-title small').textContent = done.size + '/' + sites.length + ' 站 · 0 条';
+      return;
+    }
+    box.innerHTML = merged.map(posterHTML).join('');
+    bindPosters(box, state.site);   // 每条海报按 __siteKey 用各自来源站打开详情
+    $('.section-title small').textContent = okSites + '/' + sites.length + ' 站有结果 · ' + merged.length + ' 条' +
+      (skipped ? ' · 跳过 ' + skipped + ' 个暂不可用源' : '') + (final ? '' : ' · 搜索中…');
+  };
+
+  // 单站完成：合并去重后立刻渲染。当前站（sites[0]）的结果优先，用「到达顺序」即可近似。
+  const onSite = (site, list, ok) => {
+    if (myToken !== doSearch._token) return;
+    done.add(site.key);
+    if (ok && list.length) { okSites++; benchAnswered(site.key, 'search'); }
+    else failedSites.add(site);
     list.forEach((v) => {
       const k = String(v.vod_id) + '|' + String(v.vod_name || '');
       if (seenVod[k]) return;
@@ -1390,17 +2298,24 @@ async function doSearch(kw) {
       v.__siteKey = site.key;
       merged.push(v);
     });
+    render(false);
+  };
+
+  sites.forEach((s) => {
+    cmsGet(join(apiBase(s), { ac: 'videolist', wd: kw, pg: 1 }), 8000)
+      .then((d) => onSite(s, Array.isArray(d.list) ? d.list : [], true))
+      .catch(() => onSite(s, [], false));
   });
 
-  if (!merged.length) {
-    box.innerHTML = '<div class="empty">已搜索 ' + sites.length + ' 个站点，均未找到「' + esc(kw) + '」相关资源<br><span class="muted">换个关键词试试，或稍后再搜</span></div>';
-    $('.section-title small').textContent = sites.length + ' 站 · 0 条';
-    return;
-  }
-  box.innerHTML = merged.map(posterHTML).join('');
-  bindPosters(box, state.site);   // 每条海报按 __siteKey 用各自来源站打开详情
-  $('.section-title small').textContent = okSites + '/' + sites.length + ' 站有结果 · 共 ' + merged.length + ' 条';
+  // 12s 总兜底：到点后把「搜索中」文案收尾；已拿到的数据保留，不再空白页
+  setTimeout(() => {
+    if (myToken !== doSearch._token) return;
+    // v1.17：本轮有站成功，才把「返回空/失败」的站记一轮失败；全网都失败时不记（避免误伤）
+    if (okSites > 0) failedSites.forEach((s) => benchFailed(s.key, 'search'));
+    render(true);
+  }, 12000);
 }
+doSearch._token = 0;
 
 // ---------- live ----------
 let liveCache = null;
@@ -2178,6 +3093,8 @@ function renderStore(kind) {
       const site = state.sites.find((s) => s.name === item.site || s.key === item.siteKey);
       if (!site) { toast('原站点已不在当前订阅中'); return; }
       state.site = site; renderSites();
+      // v1.14：带上上次看到的集名/秒数/线路名，详情加载完自动续播
+      state.pendingResume = item.pos > 0 ? { pos: item.pos, ep: item.ep, src: item.src } : null;
       openDetail(site, item.id, item.name);
     };
   });
@@ -2195,13 +3112,18 @@ function addHistory(item) {
   saveLS('ms_history', state.history);
 }
 
-// 播放进度写入历史（供历史页显示"已看到 xx:xx"）
+// 播放进度写入历史（v1.14：同时记线路名 src，供「真·续播」定位回同一线路/集/秒）
 function updateHistoryProgress(title, pos, epName) {
   const key = state.currentPlay && state.currentPlay.title;
   if (!key) return;
   const h = state.history.find((x) => x.name === key);
   if (!h) return;
-  h.pos = pos; if (epName) h.ep = epName; h.at = Date.now();
+  h.pos = pos;
+  if (epName) h.ep = epName;
+  // 线路名由 openPlayer 从 meta.site 之外的 srcName 带进来（详情 tab 名）
+  const srcName = state.currentPlay && state.currentPlay.srcName;
+  if (srcName) h.src = srcName;
+  h.at = Date.now();
   saveLS('ms_history', state.history);
 }
 
@@ -2232,11 +3154,26 @@ function openSettings() {
   $('#vlDanmakuArea').textContent = Math.round((s.danmakuArea != null ? s.danmakuArea : 0.5) * 100) + '%';
   $('#rgDanmakuSpeed').value = s.danmakuSpeed || 8;
   $('#vlDanmakuSpeed').textContent = String(s.danmakuSpeed || 8);
+  // v1.16：片头/片尾设置（默认 90 / 120）
+  const inIntro = $('#inSkipIntro'), inOutro = $('#inSkipOutro');
+  if (inIntro) inIntro.value = s.skipIntro != null ? s.skipIntro : 90;
+  if (inOutro) inOutro.value = s.skipOutro != null ? s.skipOutro : 120;
+  // v1.19：片尾自适应默认开；老配置没有这个字段时也当作开
+  const swAuto = $('#swOutroAuto');
+  if (swAuto) swAuto.checked = s.skipOutroAuto !== false;
   $('#settingsMsg').textContent = '';
   $('#settingsDialog').classList.remove('hidden');
   MS.storeInfo().then((i) => { if (i && i.dir) $('#setPath').textContent = i.dir; }).catch(() => {});
 }
 $('#btnSettings').onclick = openSettings;
+// v1.20：跳过设置面板（按本片设定）
+{
+  const b = $('#btnSkipCfg');
+  if (b) b.onclick = openSkipCfg;
+  const c1 = $('#skipCfgClose'); if (c1) c1.onclick = () => { const d = $('#skipCfgDialog'); if (d) d.classList.add('hidden'); };
+  const c2 = $('#skipCfgApply'); if (c2) c2.onclick = applySkipCfg;
+  const c3 = $('#skipCfgReset'); if (c3) c3.onclick = resetSkipCfg;
+}
 $('#btnSettingsCancel').onclick = () => $('#settingsDialog').classList.add('hidden');
 $('#segTheme').querySelectorAll('button').forEach((b) => b.onclick = () => {
   $('#segTheme').querySelectorAll('button').forEach((x) => x.classList.remove('on'));
@@ -2261,6 +3198,11 @@ $('#btnSettingsOk').onclick = async () => {
     danmakuFontSize: parseInt($('#rgDanmakuFont').value, 10),
     danmakuArea: parseInt($('#rgDanmakuArea').value, 10) / 100,
     danmakuSpeed: parseInt($('#rgDanmakuSpeed').value, 10),
+    // v1.16：片头/片尾秒数，钳制到 0~600
+    skipIntro: Math.min(600, Math.max(0, parseInt($('#inSkipIntro').value, 10) || 0)),
+    skipOutro: Math.min(600, Math.max(0, parseInt($('#inSkipOutro').value, 10) || 0)),
+    // v1.19：短剧自动缩短片尾跳过时长，关掉则严格用上面的固定秒数
+    skipOutroAuto: !$('#swOutroAuto') || !!$('#swOutroAuto').checked,
   };
   applyTheme(patch.theme);
   await saveSettings(patch);
@@ -2287,7 +3229,7 @@ async function importBackupFile() {
     // 恢复设置并重载订阅
     state.settings = await MS.getSettings();
     applyTheme(state.settings.theme);
-    state.site = null; state.typeMap = {}; state.catList = {}; state._catTid = {}; homeCache = {};
+    state.site = null; state.typeMap = {}; state.catList = {}; state.catCache = {}; state._catTid = {}; homeCache = {};
     liveCache = null; liveState.channels = []; liveState.cats = []; liveState.current = null;
     await loadConfig();
     $('#settingsDialog').classList.add('hidden');
@@ -2310,7 +3252,7 @@ $('#btnResetYes').onclick = async () => {
       try { localStorage.removeItem(k); } catch (e) {}
     });
     state.favorites = []; state.history = []; state.site = null;
-    state.typeMap = {}; state.catList = {}; state._catTid = {}; homeCache = {};
+    state.typeMap = {}; state.catList = {}; state.catCache = {}; state._catTid = {}; homeCache = {};
     liveCache = null; liveState.channels = []; liveState.cats = []; liveState.current = null;
     state.settings = await MS.getSettings();
     applyTheme(state.settings.theme);
@@ -2324,7 +3266,7 @@ $('#btnResetYes').onclick = async () => {
 // ---- 采集站 ----
 $('#btnReload').onclick = async () => {
   if (state.shellMode) { toast('尚未导入订阅'); return; }
-  state.typeMap = {}; state.catList = {}; state._catTid = {}; homeCache = {};
+  state.typeMap = {}; state.catList = {}; state.catCache = {}; state._catTid = {}; homeCache = {};
   await loadConfig();
   liveCache = null; liveState.channels = []; liveState.cats = []; liveState.current = null;
   if (state.view === 'live') renderLive();
@@ -2510,7 +3452,10 @@ async function switchLine() {
   if (!url) { toast('当前订阅未记录源地址，请重新导入一次订阅'); return; }
   try {
     const r = await MS.httpGet(url, { 'User-Agent': 'okhttp/3.15' }, 25000);
-    if (r.error || !r.body) throw new Error(r.error || '空响应');
+    // v1.17：四态判定——网络失败/空响应时保留上次成功配置，明确拒绝时区分提示
+    const kind0 = classifyCfgRefresh(r, state.config);
+    if (kind0 === 'UNREACHABLE') { toast('订阅地址暂时连不上，已保留当前配置'); return; }
+    if (kind0 === 'REFUSED') { toast('订阅地址未返回有效配置，已保留当前配置'); return; }
     const root = JSON.parse(r.body);
     const trail = state.settings.lineTrail || [];
     const curUrl = trail.length ? trail[trail.length - 1].url : '';
@@ -2522,7 +3467,8 @@ async function switchLine() {
     if (!Array.isArray(cfg.sites) || !cfg.sites.length) throw new Error('配置中没有 sites');
     await MS.saveSubscription(cfg);
     await saveSettings({ lineTrail: newTrail });
-    state.site = null; state.typeMap = {}; state.catList = {}; state._catTid = {}; homeCache = {};
+    saveCfgMeta(cfg, url);
+    state.site = null; state.typeMap = {}; state.catList = {}; state.catCache = {}; state._catTid = {}; homeCache = {};
     liveCache = null; liveState.channels = []; liveState.cats = []; liveState.current = null;
     await loadConfig();
     setView('home');
@@ -2587,8 +3533,9 @@ $('#btnImportOk').onclick = async () => {
     // 记住源地址与选线路径，供「切换线路」随时重选
     await saveSettings({ subscriptionUrl: url, lineTrail: trail });
     await MS.saveSubscription(cfg);
+    saveCfgMeta(cfg, url);
     // 重置站点选择，让新配置生效
-    state.site = null; state.typeMap = {}; state.catList = {}; state._catTid = {}; homeCache = {};
+    state.site = null; state.typeMap = {}; state.catList = {}; state.catCache = {}; state._catTid = {}; homeCache = {};
     liveCache = null; liveState.channels = []; liveState.cats = []; liveState.current = null;
     await loadConfig();
     $('#importDialog').classList.add('hidden');
@@ -2598,8 +3545,17 @@ $('#btnImportOk').onclick = async () => {
   } catch (e) { msg.textContent = '导入失败：' + e.message; }
 };
 
+// v1.16：启动耗时埋点（仅自检模式输出到 console，主进程会捕获 [boot] 前缀）
+const _bootT0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+function bootMs(tag) {
+  const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  try { console.log('[boot] T+' + Math.round(now - _bootT0) + 'ms ' + tag); } catch (e) {}
+}
+
 (async function init() {
+  bootMs('init start');
   try { $('#version').textContent = 'v' + (await MS.appVersion()); } catch (e) {}
+  bootMs('appVersion done');
 
   // 先加载用户设置（主题等），保证首屏就是用户上次的主题
   try {
@@ -2615,9 +3571,12 @@ $('#btnImportOk').onclick = async () => {
   if (state.settings.liveDecoder) liveState.decoder = state.settings.liveDecoder;
   if (state.settings.livePlayer) liveState.player = state.settings.livePlayer;
 
+  bootMs('settings done');
+
   // v1.11：播放器必须在渲染直播页之前检测好。原来放在 ensureLiveData() 末尾，
   // 导致首次进直播页时 UI 已画好但 players 还是空的 → 看不到 mpv/硬解选项。
   try { liveState.players = await MS.detectPlayers(); } catch (e) { liveState.players = {}; }
+  bootMs('detectPlayers done');
 
   bindPlayerControls();
 
@@ -2631,6 +3590,7 @@ $('#btnImportOk').onclick = async () => {
     state.shellMode = true;
     renderShell();
   }
+  bootMs('loadConfig done' + (state.shellMode ? ' (shell mode)' : ''));
 
   if (state.shellMode) {
     state.bootReady = true;
@@ -2657,6 +3617,7 @@ $('#btnImportOk').onclick = async () => {
       }
     }
   } catch (e) { console.log('[boot] 自动选站异常:', e && e.message); }
+  bootMs('probeAllSites done');
   state.bootReady = true;   // 启动测速完成标记（自检用）
 })();
 
@@ -2712,7 +3673,58 @@ window.__msSelfTest = {
   markLineHealth: markLineHealth,
   probeChannelLazy: probeChannelLazy,
   liveAutoNextLine: liveAutoNextLine,
+  // v1.14：点播续播 + 自动换线 + 渐进式搜索
+  vodAutoNextLine: vodAutoNextLine,
+  openPlayer: openPlayer,
+  doSearch: doSearch,
   addHistory: addHistory,
   renderStore: renderStore,
   fmtTime: fmtTime,
+  // v1.16：上下集 + 跳过片头片尾
+  switchEpisode: switchEpisode,
+  updateEpButtons: updateEpButtons,
+  getSkipSettings: getSkipSettings,
+  handleSkipOnTimeUpdate: handleSkipOnTimeUpdate,
+  resetSkipState: resetSkipState,
+  playEpisode: playEpisode,
+  // v1.17：失败源降级 + 配置四态 + 详情落盘
+  benchRemaining: benchRemaining,
+  benchActive: benchActive,
+  benchFailed: benchFailed,
+  benchAnswered: benchAnswered,
+  benchLoad: benchLoad,
+  BENCH: BENCH,
+  classifyCfgRefresh: classifyCfgRefresh,
+  detailHash: detailHash,
+  detailDiskPut: detailDiskPut,
+  detailDiskGet: detailDiskGet,
+  // v1.18：播放器稳定性
+  siteReferer: siteReferer,
+  installHlsQualitySetting: installHlsQualitySetting,
+  makeFlvLoader: makeFlvLoader,
+  fallbackToExternalPlayer: fallbackToExternalPlayer,
+  vodLineKey: vodLineKey,
+  vodLineMark: vodLineMark,
+  vodLineScore: vodLineScore,
+  // v1.19：播放偏好记忆 / 缓冲提示 / 片尾自适应
+  getPlayPrefs: getPlayPrefs,
+  savePlayPrefs: savePlayPrefs,
+  applyPlayPrefs: applyPlayPrefs,
+  bindPlayPrefsRecorder: bindPlayPrefsRecorder,
+  showBuffering: showBuffering,
+  bindBufferingHint: bindBufferingHint,
+  effectiveOutro: effectiveOutro,
+  // v1.20：分类通用候选 / 自动换站 / 每部片独立跳过设置
+  resolveCatTids: resolveCatTids,
+  fetchCategoryFromOtherSites: fetchCategoryFromOtherSites,
+  openCategory: openCategory,
+  getSkipProfiles: getSkipProfiles,
+  getSkipProfile: getSkipProfile,
+  setSkipProfile: setSkipProfile,
+  clearSkipProfile: clearSkipProfile,
+  currentSkipTitle: currentSkipTitle,
+  openSkipCfg: openSkipCfg,
+  applySkipCfg: applySkipCfg,
+  resetSkipCfg: resetSkipCfg,
+  updateSkipCfgButton: updateSkipCfgButton,
 };

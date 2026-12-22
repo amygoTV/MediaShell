@@ -1,0 +1,13 @@
+{
+  "theme": "dark",
+  "danmaku": false,
+  "danmakuOpacity": 0.85,
+  "danmakuFontSize": 22,
+  "danmakuArea": 0.5,
+  "danmakuSpeed": 8,
+  "liveTimeout": 8,
+  "liveDecoder": "hardware",
+  "livePlayer": "mpv",
+  "autoSite": true,
+  "lastSite": "少儿动漫点播"
+}

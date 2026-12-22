@@ -286,12 +286,38 @@ body.light .live-external{background:radial-gradient(circle at 50% 40%, #eef2fb 
 /* v1.13：ArtPlayer 自带控制栏接管，隐藏旧自写控制条（保留 DOM 以便回退） */
 .player-controls{display:none !important;}
 .player-msg{position:absolute; color:var(--muted); font-size:14px; text-align:center; line-height:1.8;}
+/* v1.19：缓冲提示。pointer-events:none 保证不挡右下角浮动按钮的点击 */
+.player-buffering{position:absolute; inset:0; z-index:6; display:flex; align-items:center;
+  justify-content:center; gap:10px; pointer-events:none; color:#fff; font-size:14px;
+  text-shadow:0 1px 3px rgba(0,0,0,.9); background:rgba(0,0,0,.16);}
+.player-buffering.hidden{display:none;}
+.pb-spin{width:22px; height:22px; border:2px solid rgba(255,255,255,.3); border-top-color:#fff;
+  border-radius:50%; animation:pb-spin .8s linear infinite;}
+@keyframes pb-spin{to{transform:rotate(360deg);}}
 .player-side{width:250px; flex:0 0 250px; background:var(--panel); border-left:1px solid var(--line);
   display:flex; flex-direction:column; padding:14px 10px;}
-/* v1.13.2：全屏/小窗按钮放到播放区下方区外工具栏（顶栏不放，避免与 ArtPlayer 控制栏重叠） */
-.player-tools{flex:0 0 auto; display:flex; gap:8px; align-items:center; justify-content:flex-start;
-  padding:8px 16px; background:var(--panel); border-top:1px solid var(--line);}
-.player-tools .ghost-btn{min-width:78px;}
+/* v1.16：全屏/小窗/上下集按钮浮在播放画面右下角（ArtPlayer 控制栏之上）
+   v1.20.2 修正（两处）：
+   1) 静止 opacity 由 .25 提到 .85 —— 原样式下白色小图标叠在深色画面上几乎隐形。
+   2) z-index 由 8 提到 200 —— ArtPlayer 的 .art-video-player 是 z-index:auto 的 relative，
+      不建立层叠上下文，其子层 .art-video(z=10) / .art-bottom(z=60) 会直接与本按钮(z=8)
+      在同一层比较，视频一播放就把按钮整个盖住（elementFromPoint 实测命中 art-video）。
+      ArtPlayer 内部最高层是 .art-contextmenus z=120，故本按钮取 200 稳压其上。 */
+.player-float-actions{position:absolute; right:14px; bottom:64px; z-index:200;
+  display:flex; align-items:center; gap:6px; opacity:.85; transition:opacity .2s;
+  filter:drop-shadow(0 2px 6px rgba(0,0,0,.85));}
+.player-stage:hover .player-float-actions, .player-float-actions:hover{opacity:1;}
+.pf-btn{background:rgba(20,24,32,.88); border:1px solid rgba(255,255,255,.55); color:#fff;
+  min-width:34px; height:32px; padding:0 8px; border-radius:6px; cursor:pointer;
+  font-size:14px; line-height:1; display:inline-flex; align-items:center; justify-content:center;}
+.pf-btn:hover{background:rgba(0,0,0,.95); border-color:var(--accent2);}
+.pf-btn:disabled{opacity:.4; cursor:not-allowed;}
+.pf-btn.pf-skip{font-size:12px; min-width:88px; background:rgba(255,140,0,.92); border-color:rgba(255,180,80,.95);}
+.pf-btn.pf-skip:hover{background:rgba(255,150,0,.98);}
+/* v1.20.2：单片跳过设置按钮常显加高亮，让用户一眼看到"每部片可单独设定" */
+.pf-btn.pf-cfg{background:rgba(255,92,122,.92); border-color:rgba(255,150,170,.95);}
+.pf-btn.pf-cfg:hover{background:rgba(255,110,138,.98);}
+.player-float-actions .hidden{display:none;}
 .episode-list{flex:1; overflow-y:auto; display:grid; grid-template-columns:1fr 1fr; gap:6px; align-content:start;}
 
 /* buttons */
@@ -399,6 +425,8 @@ body.light .live-center-play{border-color:rgba(0,0,0,.35); color:#333;}
 .set-range::-webkit-slider-thumb{-webkit-appearance:none; width:13px; height:13px; border-radius:50%;
   background:var(--accent); cursor:pointer;}
 .set-val{width:56px; text-align:right; color:var(--muted); font-size:12px;}
+.set-num{width:80px; flex:0 0 80px; background:var(--panel2); border:1px solid var(--line);
+  color:var(--text); border-radius:6px; padding:5px 8px; font-size:13px;}
 .set-path{font-size:11px; color:var(--muted); word-break:break-all; line-height:1.5;}
 .seg{display:inline-flex; border:1px solid var(--line); border-radius:7px; overflow:hidden;}
 .seg button{background:var(--panel2); border:none; color:var(--muted); padding:6px 16px;

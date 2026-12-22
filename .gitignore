@@ -7,3 +7,7 @@ userdata/
 dist-exe*/
 dist-*/
 dist*/
+
+players/*.exe
+players/*.dll
+players/*.com
