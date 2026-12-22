@@ -298,6 +298,12 @@ function createWindow() {
     win.on('unmaximize', () => { try { syncEmbedCarrier(); } catch (e) {} });
     win.on('minimize', () => { try { if (embedCarrier && !embedCarrier.isDestroyed()) embedCarrier.hide(); } catch (e) {} });
     win.on('restore', () => { try { if (embedCarrier && !embedCarrier.isDestroyed()) embedCarrier.showInactive(); } catch (e) {} });
+    // v1.22：Electron 全屏按 Esc 会自己退出，这里同步复位承载窗口与渲染层状态
+    win.on('leave-full-screen', () => {
+      if (!embedFullscreen) return;
+      setEmbedFullscreen(false);
+      try { win.webContents.send('live-embed-fullscreen-changed', false); } catch (e) {}
+    });
   } catch (e) {}
 
 
@@ -908,6 +914,8 @@ function closeEmbed() {
     const w = embedCarrier;
     embedCarrier = null;
     embedPip = false;
+    embedFullscreen = false;
+    embedFsBounds = null;
     try { w.destroy(); } catch (e) {}
   }
   showOverlay(false);   // v1.13.5：停播 → 收起右下角浮层
@@ -918,8 +926,43 @@ function closeEmbed() {
 let embedPip = false;
 let embedPipBounds = null;
 const PIP_W = 480, PIP_H = 270, PIP_MARGIN = 24;
+// v1.22：内嵌播放的「真全屏」状态。
+// 根因：mpv 以 --wid 挂成承载窗口的**子窗口**，承载窗口尺寸恰好等于播放区，
+// 给 mpv 发 `set fullscreen=yes` 时子窗口被父窗口裁回播放区，画面根本不会全屏。
+// 正解是让承载窗口（父窗口）铺满屏幕、mpv 子窗口随 WM_SIZE 自动跟随。
+let embedFullscreen = false;
+let embedFsBounds = null;
+
+function setEmbedFullscreen(on) {
+  if (!embedCarrier || embedCarrier.isDestroyed()) return { error: 'no-carrier' };
+  try {
+    if (on && !embedFullscreen) {
+      if (embedPip) setEmbedPip(false);   // 小窗态先还原，避免两套 bounds 抢
+      embedFsBounds = embedCarrier.getBounds();
+      const disp = require('electron').screen.getDisplayMatching(embedFsBounds);
+      // 主窗口一起进全屏：Esc 由 Electron 自动退出，且主窗口 DOM 仍是退出通道之一
+      try { win.setFullScreen(true); } catch (e) {}
+      embedCarrier.setBounds(disp.bounds);
+      embedCarrier.setAlwaysOnTop(true, 'screen-float');
+      try { embedCarrier.showInactive(); } catch (e) {}
+      embedFullscreen = true;
+      showOverlay(false);                 // 按钮已移出画面，全屏时不显示浮层
+    } else if (!on && embedFullscreen) {
+      try { win.setFullScreen(false); } catch (e) {}
+      embedCarrier.setAlwaysOnTop(false);
+      embedFullscreen = false;
+      if (embedFsBounds) embedCarrier.setBounds(embedFsBounds);
+      embedFsBounds = null;
+      syncEmbedCarrier();                 // 按最新播放区矩形复位
+    }
+    return { ok: true, fullscreen: embedFullscreen };
+  } catch (e) { return { error: String(e && e.message || e) }; }
+}
+ipcMain.handle('live-embed-fullscreen', async (_e, on) => setEmbedFullscreen(!!on));
+
 function setEmbedPip(on) {
   if (!embedCarrier || embedCarrier.isDestroyed()) return { error: 'no-carrier' };
+  if (embedFullscreen) setEmbedFullscreen(false);  // v1.22：先退出全屏再进小窗
   try {
     if (on && !embedPip) {
       // 记住当前播放区位置，退出小窗时还原
@@ -938,7 +981,7 @@ function setEmbedPip(on) {
       if (embedPipBounds) embedCarrier.setBounds(embedPipBounds);
       embedPip = false;
       embedPipBounds = null;
-      showOverlay(true);         // v1.13.5：退出小窗 → 浮层回到播放区右下角
+      showOverlay(false);        // v1.22：按钮移出画面，区外工具栏常显
     }
     return { ok: true, pip: embedPip };
   } catch (e) { return { error: String(e && e.message || e) }; }
@@ -1062,8 +1105,9 @@ ipcMain.handle('live-embed', async (_e, playerKey, url, decodeMode, rect) => {
         ' exe=' + exe + '\n  args=' + args.join(' ') + '\n', 'utf8');
     } catch (e) {}
     child.on('exit', () => { if (embedChild === child) embedChild = null; });
-    // v1.13.5：播放起来了 → 把「全屏/小窗」浮层显示到画面右下角
-    const overlayOk = showOverlay(true);
+    // v1.22：按钮移出画面（区外工具栏常显），不再创建/显示贴在画面上的浮层。
+    // 返回 overlay:false 让渲染层 liveSetToolsFallback(true) 显示区外那份工具栏。
+    const overlayOk = showOverlay(false);
     return { ok: true, exe, embedded: true, overlay: overlayOk };
   } catch (err) { closeEmbed(); return { error: String(err && err.message || err) }; }
 });
@@ -1072,6 +1116,7 @@ ipcMain.handle('live-embed', async (_e, playerKey, url, decodeMode, rect) => {
 function syncEmbedCarrier() {
   if (!embedCarrier || embedCarrier.isDestroyed()) return;
   if (embedPip) return;  // v1.13.1：小窗模式下不跟随主窗口，保持悬浮在右下角
+  if (embedFullscreen) return;  // v1.22：全屏时承载窗口自己占满屏幕，不能被拉回播放区
   try {
     const rect = lastEmbedRect;
     if (!rect) return;
@@ -1160,6 +1205,9 @@ ipcMain.on('live-embed-rect', (_e, rect) => {
   lastEmbedRect = rect;
   if (!embedCarrier || embedCarrier.isDestroyed()) return;
   if (embedPip) return;  // v1.13.1：小窗模式下忽略渲染层的播放区坐标上报
+  // v1.22：主窗口进全屏会触发 resize → 渲染层上报新 rect，若照常复位会把全屏画面
+  // 拉回播放区大小。全屏期间只记 rect（退出时要用），不改承载窗口 bounds。
+  if (embedFullscreen) return;
   try {
     const cb = win.getContentBounds();
     embedCarrier.setBounds({
@@ -1188,6 +1236,8 @@ ipcMain.handle('live-embed-info', async () => {
       pipe: embedPipeName,
       childPid: embedChild ? embedChild.pid : null,
       logPath: embedMpvLogPath || null,
+      fullscreen: embedFullscreen,   // v1.22
+      pip: embedPip,
     };
   } catch (e) { return { error: String(e && e.message || e) }; }
 });

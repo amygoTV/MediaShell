@@ -1,7 +1,10 @@
 'use strict';
 /* 影视舱 MediaShell - renderer */
 const $ = (s) => document.querySelector(s);
-const $$ = (s) => Array.from(document.querySelectorAll(s));
+// v1.22：支持第二个「作用域容器」参数。此前定义只收一个参数，但项目里 20+ 处
+// 调用写成 $$('.ep', epGrid) / $$('.row-item', c) 想限定在某个容器内，第二个参数被静默忽略，
+// 实际退化成全 document 查询 → 会误把播放器里残留的同名节点一起绑定（点集数/删历史串行）。
+const $$ = (s, root) => Array.from((root || document).querySelectorAll(s));
 const MS = window.MediaShell;
 
 const state = {
@@ -879,18 +882,32 @@ async function fetchChildrenCapped(site, ids, enough, timeoutMs) {
 // 取分类资源：父类(type_pid=0且有子类)本身常无数据，聚合其子类；否则直接取该 type_id
 // v1.20：父类无数据时不再只找「pid 直系子类」，改用 resolveCatTids 的四路通用候选
 // （实测多个站分类是扁平的，pid 全空 → 原逻辑必然拿不到资源）。
-async function fetchCategoryList(site, tid, pg) {
+// v1.22：返回分页信息，而不是只丢回一个数组。此前 loadCategoryPage 拿不到 pagecount/total，
+// 具体分类页（点「更多」进入、带 tid）干脆不渲染翻页按钮 → 用户看到「有的分类不能翻页」。
+async function fetchCategoryPage(site, tid, pg) {
   pg = pg || 1;
   const d = await cmsGet(join(apiBase(site), { ac: 'videolist', t: tid, pg }), 9000);
   let list = d.list || [];
-  if (list.length) return list;
+  if (list.length) {
+    return {
+      list,
+      pagecount: Number(d.pagecount || 1) || 1,
+      total: Number(d.total || 0) || 0,
+      aggregated: false,
+    };
+  }
+  // 父类自身无数据 → 展开子类聚合（这种结果不是分页数据，不能给「下一页」）
   const catName = (state.catList[site.key] || []).find((c) => String(c.id) === String(tid));
   const children = resolveCatTids(site, catName ? catName.name : '', tid)
     .filter((x) => String(x) !== String(tid));
   if (children.length) {
     list = await fetchChildrenCapped(site, children.slice(0, 24), 40, 9000);
   }
-  return list;
+  return { list, pagecount: 1, total: list.length, aggregated: true };
+}
+// 兼容旧调用者（fetchCategoryByName 只要数组）
+async function fetchCategoryList(site, tid, pg) {
+  return (await fetchCategoryPage(site, tid, pg)).list;
 }
 
 // v1.20：分类结果内存缓存（5 分钟 TTL）。
@@ -1103,31 +1120,50 @@ async function openCategory(name, tidHint) {
   await loadCategoryPage(s, tid, name, 1);
 }
 
+// v1.22：所有分类页共用同一套分页控件。
+function renderCatPager(pager, pg, total, totalNum, note, onChange) {
+  if (!pager) return;
+  const info = (note ? esc(note) + ' · ' : '') + '第 ' + pg + ' / ' + total + ' 页 · 共 ' + (totalNum || 0) + ' 部';
+  pager.innerHTML = '<button id="prevPage"' + (pg <= 1 ? ' disabled' : '') + '>‹ 上一页</button>' +
+    '<span class="page-info">' + info + '</span>' +
+    '<button id="nextPage"' + (pg >= total ? ' disabled' : '') + '>下一页 ›</button>';
+  const pv = $('#prevPage'), nv = $('#nextPage');
+  if (pv) pv.onclick = () => onChange(Math.max(1, pg - 1));
+  if (nv) nv.onclick = () => onChange(pg + 1);
+}
+
 async function loadCategoryPage(site, tid, name, pg) {
+  pg = Math.max(1, Number(pg) || 1);
   const listBox = $('#catList'); const pager = $('#catPager');
   if (!listBox) return;
   listBox.innerHTML = '<div class="empty"><span class="spinner"></span>加载中…</div>';
   try {
+    let page;
     if (tid == null) {
       // 全部：直接 videolist
       const d = await cmsGet(join(apiBase(site), { ac: 'videolist', pg }), 9000);
-      const list = d.list || [];
-      listBox.innerHTML = list.map(posterHTML).join('') || '<div class="empty">暂无数据</div>';
-      bindPosters(listBox, site);
-      const total = Number(d.pagecount || 1) || 1;
-      pager.innerHTML = '<button id="prevPage"' + (pg <= 1 ? ' disabled' : '') + '>‹ 上一页</button>' +
-        '<span class="page-info">第 ' + pg + ' / ' + total + ' 页 · 共 ' + (d.total || 0) + ' 部</span>' +
-        '<button id="nextPage"' + (pg >= total ? ' disabled' : '') + '>下一页 ›</button>';
-      const pv = $('#prevPage'), nv = $('#nextPage');
-      if (pv) pv.onclick = () => loadCategoryPage(site, tid, name, pg - 1);
-      if (nv) nv.onclick = () => loadCategoryPage(site, tid, name, pg + 1);
-      return;
+      page = {
+        list: d.list || [],
+        pagecount: Number(d.pagecount || 1) || 1,
+        total: Number(d.total || 0) || 0,
+        aggregated: false,
+      };
+    } else {
+      page = await fetchCategoryPage(site, tid, pg);
     }
-    const list = await fetchCategoryList(site, tid, pg);
+    const list = page.list || [];
     listBox.innerHTML = list.length ? list.map(posterHTML).join('') : '<div class="empty">该分类暂无数据</div>';
     bindPosters(listBox, site);
-    const children = (state.catList[site.key] || []).filter((c) => String(c.pid) === String(tid));
-    pager.innerHTML = '<div class="muted">分类ID ' + tid + (children.length ? '（父类，已聚合 ' + children.length + ' 个子类）' : '') + ' · 本页 ' + list.length + ' 部</div>';
+    // 翻页后回到内容区顶部，避免停在上一页的中段
+    try { const c = $('#content'); if (c) c.scrollTop = 0; } catch (e) {}
+    if (page.aggregated) {
+      // 子类聚合结果是一次性抓回来的，不是分页数据；给翻页按钮只会拿到重复内容
+      if (pager) pager.innerHTML = '<div class="muted">父类聚合结果 · 本页 ' + list.length + ' 部（该结果不支持翻页）</div>';
+      return;
+    }
+    const children = tid == null ? [] : (state.catList[site.key] || []).filter((c) => String(c.pid) === String(tid));
+    const note = tid == null ? '' : '分类ID ' + tid + (children.length ? '（父类，已聚合 ' + children.length + ' 个子类）' : '');
+    renderCatPager(pager, pg, page.pagecount, page.total, note, (n) => loadCategoryPage(site, tid, name, n));
   } catch (e) { listBox.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>'; }
 }
 
@@ -2625,10 +2661,10 @@ function renderLive() {
           '<span id="liveMsg" class="live-msg-inline">点左侧频道，即在下方播放区用 mpv 硬解播放（不弹窗）</span>' +
           '<span class="live-state-chip hidden" id="liveStateChip"></span>' +
         '</div>' +
-        // v1.13.1：播放区被原生 mpv 子窗口盖住，区内 DOM 不可见 → 全屏/小窗按钮必须放区外
-        // v1.13.5：按钮改到「画面右下角」的独立浮层窗口（浮在画面上），
-        // 这里这份区外工具栏仅作浮层不可用时的兜底，默认隐藏（.off）。
-        '<div class="live-tools off" id="liveTools">' +
+        // v1.22：按钮移出画面，常显在播放区下方的文档流工具栏里。
+        // 原生 mpv 子窗口会盖住播放区内所有 DOM，贴在画面上的浮层按钮既挡画面
+        // 又在全屏时失效；区外按钮始终可点，是唯一可靠的交互入口。
+        '<div class="live-tools" id="liveTools">' +
           '<button id="btnLiveFullscreen" class="mini-btn" title="全屏播放（或双击画面，Esc 退出）">⛶ 全屏</button>' +
           '<button id="btnLivePiP" class="mini-btn" title="画中画：把画面缩到右下角悬浮">⧉ 小窗</button>' +
         '</div>' +
@@ -2795,6 +2831,7 @@ function liveStop() {
   liveState.embedded = false;
   liveState.paused = false;
   liveState.fullscreen = false;
+  updateLiveFsButton();
   // v1.13.1：离开/切台时也复位小窗状态（承载窗口会被销毁，主进程 embedPip 同步归零）
   if (liveState.pip) { try { if (MS.liveEmbedPip) MS.liveEmbedPip(false); } catch (e) {} }
   liveState.pip = false;
@@ -2843,8 +2880,10 @@ function startEmbedStatePoll() {
   liveState._poll = setInterval(async () => {
     if (!liveState.embedded || !MS.liveEmbedQuery) return;
     try {
-      const f = await MS.liveEmbedQuery('fullscreen');
-      if (f && f.value != null) liveState.fullscreen = !!f.value;
+      // v1.22：全屏由承载窗口（父窗口）实现，读主进程状态而不是 mpv 的 fullscreen 属性
+      const info = MS.liveEmbedInfo ? await MS.liveEmbedInfo() : null;
+      if (info && info.fullscreen != null) liveState.fullscreen = !!info.fullscreen;
+      if (info && info.pip != null) liveState.pip = !!info.pip;
       const p = await MS.liveEmbedQuery('pause');
       if (p && p.value != null) liveState.paused = !!p.value;
       liveUpdateStateChip(liveState.paused);
@@ -2875,22 +2914,23 @@ function liveToggleFullscreen() {
     MS.liveEmbedPip(false).then(() => { liveState.pip = false; liveToggleFullscreen(); });
     return;
   }
-  // v1.12 内嵌模式：全屏交给 mpv（它会把画面撑满整个屏幕）
-  if (liveState.embedded && MS.liveEmbedCmd) {
-    const fs = !!(document.fullscreenElement || liveState.fullscreen);
-    const p = Promise.all([
-      MS.liveEmbedCmd(['set', 'fullscreen', fs ? 'no' : 'yes']),
-      // 双击时 click 会先触发一次暂停，进全屏时顺手恢复播放
-      fs ? Promise.resolve({ ok: true }) : MS.liveEmbedCmd(['set', 'pause', 'no']),
-    ]);
-    p.then((rs) => {
-      const err = (rs || []).filter(Boolean).find((r) => r && r.error);
-      if (err) { toast('全屏切换失败：' + err.error); return; }
+  // v1.22：内嵌模式全屏改由承载窗口（父窗口）铺满屏幕实现。
+  // 旧实现给 mpv 发 `set fullscreen yes`，但 mpv 是 --wid 嵌入的子窗口，
+  // 被父窗口裁剪回播放区大小 → 按钮点了画面不变。子窗口自己无法真全屏。
+  if (liveState.embedded && MS.liveEmbedFullscreen) {
+    const fs = !!liveState.fullscreen;
+    MS.liveEmbedFullscreen(!fs).then((r) => {
+      if (r && r.error) { toast('全屏切换失败：' + r.error); return; }
       liveState.fullscreen = !fs;
-      if (!fs) liveState.paused = false;
+      // 双击时 click 会先触发一次暂停，进全屏顺手恢复播放
+      if (!fs) {
+        liveState.paused = false;
+        if (MS.liveEmbedCmd) MS.liveEmbedCmd(['set', 'pause', 'no']).catch(() => {});
+      }
+      updateLiveFsButton();
       liveUpdateStateChip(liveState.paused);
-      toast(fs ? '已退出全屏' : '已全屏播放（按 Esc 或双击退出）');
-    }).catch(() => {});
+      toast(fs ? '已退出全屏' : '已全屏播放（按 Esc 或双击画面退出）');
+    }).catch(() => { toast('全屏切换失败'); });
     return;
   }
   const screen = $('#liveScreen'); if (!screen) return;
@@ -2921,11 +2961,17 @@ async function liveTogglePiP() {
     await v.requestPictureInPicture();
   } catch (e) { toast('小窗播放失败：' + (e && e.message || e)); }
 }
-// v1.13.5：区外兜底工具栏的显隐。
-// 浮层（画面右下角）可用时隐藏区外那份；浮层创建失败时显示出来兜底。
+// v1.13.5：区外兜底工具栏的显隐。v1.22 起浮层不再显示，区外工具栏常显。
 function liveSetToolsFallback(show) {
   const t = $('#liveTools');
   if (t) t.classList.toggle('off', !show);
+}
+// v1.22：区外「全屏」按钮随状态改文案，避免全屏时按钮还写着「全屏」
+function updateLiveFsButton() {
+  const b = $('#btnLiveFullscreen');
+  if (!b) return;
+  b.textContent = liveState.fullscreen ? '⛶ 退出全屏' : '⛶ 全屏';
+  b.classList.toggle('on', !!liveState.fullscreen);
 }
 
 function bindLiveControls() {
@@ -2950,6 +2996,18 @@ function bindLiveControls() {
       else if (action === 'pip') liveTogglePiP();
     });
   }
+  // v1.22：Esc 由 Electron 退出主窗口全屏后，主进程把状态同步回来
+  if (MS.onLiveEmbedFullscreenChanged) {
+    MS.onLiveEmbedFullscreenChanged((on) => {
+      liveState.fullscreen = !!on;
+      updateLiveFsButton();
+      liveUpdateStateChip(liveState.paused);
+    });
+  }
+  // Esc 兜底（Electron 的 leave-full-screen 与这里都幂等，不会双切）
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && liveState.fullscreen) liveToggleFullscreen();
+  }, true);
   // 播放中隐藏中央图标；暂停时短暂闪现（不常驻）
   v.addEventListener('play', () => { const cp = $('#liveCenterPlay'); if (cp) cp.classList.add('hidden'); });
   v.addEventListener('pause', () => { if (liveState.playing) liveFlashIcon(true); });
@@ -2996,7 +3054,8 @@ function livePlayChannel(ch, lineIdx, tried) {
       liveState.playing = true;
       liveState.paused = false;
       liveState.fullscreen = false;
-      // v1.13.5：浮层可用 → 隐藏区外兜底工具栏；浮层创建失败 → 显示区外那份
+      updateLiveFsButton();
+      // v1.22：按钮常驻画面外；overlay 恒为 false，区外工具栏始终显示
       liveSetToolsFallback(!(r && r.overlay));
       const panel = $('.live-external-panel');
       if (panel) panel.classList.add('hidden');

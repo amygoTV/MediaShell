@@ -3,6 +3,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 // v1.13.7：浮层动作订阅的单例 handler（避免监听器累积，见 onLiveOverlayAction）
 let overlayActionHandler = null;
+// v1.22：内嵌全屏状态（Esc 退出时主进程通知）的单例 handler
+let embedFsHandler = null;
 
 contextBridge.exposeInMainWorld('MediaShell', {
   // ---- 用户配置存储（订阅 / 设置 / 备份 / 重置）----
@@ -37,6 +39,16 @@ contextBridge.exposeInMainWorld('MediaShell', {
   // v1.13.7：浮层窗口排障（bounds/visible/alwaysOnTop/与承载窗口的重叠关系）
   liveOverlayInfo: () => ipcRenderer.invoke('live-overlay-info'),
   liveEmbedPip: (on) => ipcRenderer.invoke('live-embed-pip', on),
+  // v1.22：让承载窗口（父）铺满屏幕，mpv 子窗口随之全屏；不再依赖 mpv 自己的 fullscreen 属性
+  liveEmbedFullscreen: (on) => ipcRenderer.invoke('live-embed-fullscreen', on),
+  onLiveEmbedFullscreenChanged: (cb) => {
+    if (typeof cb !== 'function') return;
+    if (embedFsHandler) {
+      try { ipcRenderer.removeListener('live-embed-fullscreen-changed', embedFsHandler); } catch (e) {}
+    }
+    embedFsHandler = (_e, on) => { try { cb(!!on); } catch (err) {} };
+    ipcRenderer.on('live-embed-fullscreen-changed', embedFsHandler);
+  },
   // v1.13.5：右下角浮层按钮 → 主窗口渲染层（'fullscreen' | 'pip'）
   // v1.13.7：原来每次调用都 ipcRenderer.on 注册一个新监听且永不移除，
   // 而 bindLiveControls() 每次进直播页都会调一次 → 监听器累积，

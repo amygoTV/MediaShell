@@ -430,25 +430,31 @@ t('内嵌模式: 状态条在停止播放后隐藏', () => {
   } finally { ls.embedded = oldEmb; ls.playing = oldPlaying; }
 });
 
-t('内嵌模式: 双击全屏同时恢复播放', () => {
+t('v1.22 内嵌模式: 双击真全屏（承载窗口）同时恢复播放', () => {
   const st = sandbox.window.__msSelfTest;
   const ls = st.liveState;
   const cmds = [];
-  const oldEmbed = MS.liveEmbedCmd, oldEmb = ls.embedded, oldFs = ls.fullscreen, oldPaused = ls.paused;
-  try {
-    MS.liveEmbedCmd = (cmd) => { cmds.push(cmd); return Promise.resolve({ ok: true }); };
-    ls.embedded = true; ls.fullscreen = false; ls.paused = true;
-    st.liveToggleFullscreen();
-  } finally {
-    MS.liveEmbedCmd = oldEmbed; ls.embedded = oldEmb; ls.fullscreen = oldFs; ls.paused = oldPaused;
-  }
+  const fsCalls = [];
+  const oldEmbed = MS.liveEmbedCmd, oldFull = MS.liveEmbedFullscreen;
+  const oldEmb = ls.embedded, oldFs = ls.fullscreen, oldPaused = ls.paused;
+  // ⚠️ liveToggleFullscreen 的 .then() 里才发 pause no，桩必须留到微任务跑完再还原
+  const restore = () => {
+    MS.liveEmbedCmd = oldEmbed; MS.liveEmbedFullscreen = oldFull;
+    ls.embedded = oldEmb; ls.fullscreen = oldFs; ls.paused = oldPaused;
+  };
+  MS.liveEmbedCmd = (cmd) => { cmds.push(cmd); return Promise.resolve({ ok: true }); };
+  MS.liveEmbedFullscreen = (on) => { fsCalls.push(on); return Promise.resolve({ ok: true, fullscreen: on }); };
+  ls.embedded = true; ls.fullscreen = false; ls.paused = true;
+  st.liveToggleFullscreen();
   return Promise.resolve().then(() => {
-    if (!cmds.some((c) => c[0] === 'set' && c[1] === 'fullscreen' && c[2] === 'yes')) {
-      throw new Error('未进全屏: ' + JSON.stringify(cmds));
-    }
-    if (!cmds.some((c) => c[0] === 'set' && c[1] === 'pause' && c[2] === 'no')) {
-      throw new Error('进全屏未恢复播放: ' + JSON.stringify(cmds));
-    }
+    try {
+      // v1.22：全屏走父承载窗口 IPC，不再给 mpv 子窗口发 set fullscreen（那条路被父窗口裁剪）
+      if (!fsCalls.includes(true)) throw new Error('未请求承载窗口全屏: ' + JSON.stringify(fsCalls));
+      if (cmds.some((c) => c[0] === 'set' && c[1] === 'fullscreen')) throw new Error('仍在用 mpv 子窗口全屏');
+      if (!cmds.some((c) => c[0] === 'set' && c[1] === 'pause' && c[2] === 'no')) {
+        throw new Error('进全屏未恢复播放: ' + JSON.stringify(cmds));
+      }
+    } finally { restore(); }
   });
 });
 
@@ -468,14 +474,15 @@ t('v1.13 点播用 ArtPlayer + customType(m3u8)，不再 new window.Hls 直连',
   if (!/customType\s*=\s*\{\s*m3u8/.test(body)) throw new Error('未挂 customType m3u8');
   if (/new window\.Hls/.test(body)) throw new Error('点播仍直接 new Hls');
 });
-t('v1.13 makeM3u8Loader: 起播高清/错误恢复/Referer 三要素齐全', () => {
+t('v1.18 makeM3u8Loader: 自动ABR+画质选择/错误恢复/Referer 齐全', () => {
   const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
   const start = app.indexOf('function makeM3u8Loader');
   const end = app.indexOf('\n// 销毁当前 ArtPlayer', start);
   const body = app.slice(start, end);
-  [['abrEwmaDefaultEstimate', '4e6'], ['MANIFEST_PARSED', 'nextLevel'], ['NETWORK_ERROR', 'startLoad'],
-   ['MEDIA_ERROR', 'recoverMediaError'], ['Referer', 'xhrSetup'], ['capLevelToPlayerSize', 'false']]
+  [['abrEwmaDefaultEstimate', '4e6'], ['startLevel', '-1'], ['MANIFEST_PARSED', 'installHlsQualitySetting'],
+   ['NETWORK_ERROR', 'startLoad'], ['MEDIA_ERROR', 'recoverMediaError'], ['Referer', 'xhrSetup']]
     .forEach(([k, v]) => { if (body.indexOf(k) < 0 || body.indexOf(v) < 0) throw new Error('缺 ' + k + '/' + v); });
+  if (/nextLevel\s*=/.test(body)) throw new Error('仍在强制 nextLevel=最高码率，弱网易卡');
 });
 t('v1.13 健康缓存: 写入后 fresh，过期后不 fresh', () => {
   const st = sandbox.window.__msSelfTest;
@@ -538,15 +545,19 @@ t('v1.13.2: contextmenu 项用 html 字段（ArtPlayer 必填），不用 name �
   const htmls = (cm[1].match(/\bhtml\s*:/g) || []).length;
   if (names > htmls) throw new Error('存在只给 name 未给 html 的菜单项');
 });
-t('v1.13.2: 全屏/小窗按钮在播放区下方工具栏，不在顶栏 player-actions', () => {
+t('v1.16: 全屏/小窗/上下集按钮浮在播放画面右下角，不在顶栏 player-actions', () => {
   const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   const headEnd = html.indexOf('</div>', html.indexOf('class="player-actions"'));
   const actions = html.slice(html.indexOf('class="player-actions"'), headEnd + 6);
   if (/btnFullscreen|btnPiP/.test(actions)) throw new Error('全屏/小窗按钮仍在顶栏 player-actions');
-  const tools = html.match(/<div class="player-tools"[^>]*>([\s\S]*?)<\/div>/);
-  if (!tools || !/btnFullscreen/.test(tools[1]) || !/btnPiP/.test(tools[1])) {
-    throw new Error('播放区下方工具栏缺全屏或小窗按钮');
+  const float = html.match(/<div id="playerFloatActions"[^>]*>([\s\S]*?)<\/div>/);
+  if (!float || !/btnFullscreen/.test(float[1]) || !/btnPiP/.test(float[1])) {
+    throw new Error('播放画面右下角浮层缺全屏或小窗按钮');
   }
+  if (!/btnPrevEp/.test(float[1]) || !/btnNextEp/.test(float[1])) throw new Error('右下角浮层缺上一集/下一集按钮');
+  if (!/btnSkipIntro/.test(float[1])) throw new Error('右下角浮层缺跳过片头按钮');
+  const css = fs.readFileSync(path.join(ROOT, 'style.css'), 'utf8');
+  if (!/\.player-float-actions\{[^}]*position:absolute/.test(css)) throw new Error('右下角浮层 CSS 未绝对定位');
 });
 
 t('v1.13.3: doSearch 多站并发搜索，不再只搜 state.site 单站', () => {
@@ -555,7 +566,8 @@ t('v1.13.3: doSearch 多站并发搜索，不再只搜 state.site 单站', () =>
   const end = app.indexOf('\n// ---------- live ----------', start);
   const body = app.slice(start, end > 0 ? end : undefined);
   if (!/state\.sites\s*\|\|\s*\[\]/.test(body)) throw new Error('doSearch 未遍历 state.sites');
-  if (!/sites\.map\(/.test(body) || !/Promise\.all\(/.test(body)) throw new Error('未做多站并发搜索');
+  // v1.14 起改为渐进式：sites.forEach 并发发出，谁先回先渲染，不再 Promise.all 等最慢站
+  if (!/sites\.forEach\(/.test(body) || !/onSite\(s,/.test(body)) throw new Error('未做多站并发搜索');
   if (!/seenApi\[api\]/.test(body)) throw new Error('未按 api 去重站点');
   if (!/__siteKey/.test(body)) throw new Error('搜索结果未标记来源站');
   if (!/seenVod\[k\]/.test(body)) throw new Error('多站结果未去重');
@@ -625,33 +637,30 @@ t('v1.13.5: 右下角浮层窗口存在，贴播放区右下角且层级高于�
   if (!/btnFull/.test(html) || !/btnPip/.test(html)) throw new Error('浮层缺全屏/小窗按钮');
   if (!/live-overlay-action/.test(html)) throw new Error('浮层按钮未通过 IPC 通知主窗口');
 });
-t('v1.13.5: 浮层生命周期：播放时显示、停播/小窗时隐藏、退出时销毁', () => {
+t('v1.22: 按钮移出画面——浮层不再显示、区外工具栏常显、退出时仍销毁', () => {
   const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
-  // live-embed 成功后显示
-  if (!/showOverlay\(true\)/.test(main)) throw new Error('播放成功未显示浮层');
-  // closeEmbed 隐藏
+  // v1.22：live-embed 成功后不再显示贴在画面上的浮层
+  if (!/const overlayOk = showOverlay\(false\)/.test(main)) throw new Error('播放成功仍显示画面内浮层');
   const ce = main.slice(main.indexOf('function closeEmbed'), main.indexOf('function setEmbedPip'));
   if (!/showOverlay\(false\)/.test(ce)) throw new Error('停播未隐藏浮层');
-  // 小窗切换：进小窗隐藏、出小窗恢复
   const pip = main.slice(main.indexOf('function setEmbedPip'), main.indexOf("ipcMain.handle('live-embed-pip'"));
   if (!/showOverlay\(false\)/.test(pip)) throw new Error('进小窗未隐藏浮层');
-  if (!/showOverlay\(true\)/.test(pip)) throw new Error('出小窗未恢复浮层');
+  if (/showOverlay\(true\)/.test(pip)) throw new Error('出小窗又恢复了画面内浮层');
   // 退出必须销毁浮层，否则 window-all-closed 不触发 → 应用变僵尸进程
   const bq = main.slice(main.indexOf("app.on('before-quit'"));
   if (!/overlayWin\.destroy\(\)/.test(bq)) throw new Error('退出时未销毁浮层窗口');
 });
-t('v1.13.5: 渲染层接收浮层动作，区外工具栏仅作兜底', () => {
+t('v1.22: 区外工具栏常显，浮层动作通道仍保留（兼容/回退）', () => {
   const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
   if (!/MS\.onLiveOverlayAction/.test(app)) throw new Error('渲染层未订阅浮层动作');
   if (!/action === 'fullscreen'/.test(app) || !/action === 'pip'/.test(app)) throw new Error('浮层动作未映射到全屏/小窗');
-  if (!/function liveSetToolsFallback\(/.test(app)) throw new Error('缺区外兜底工具栏显隐函数');
-  // 区外工具栏默认带 off 类（浮层可用时隐藏）
-  if (!/class="live-tools off"/.test(app)) throw new Error('区外工具栏未默认隐藏');
+  if (!/function liveSetToolsFallback\(/.test(app)) throw new Error('缺区外工具栏显隐函数');
+  if (!/class="live-tools" id="liveTools"/.test(app)) throw new Error('区外工具栏未默认显示');
   const pre = fs.readFileSync(path.join(ROOT, 'preload.js'), 'utf8');
   if (!/onLiveOverlayAction/.test(pre)) throw new Error('preload 未暴露浮层动作通道');
 });
 
-t('v1.13.5: live-embed 时先记 lastEmbedRect，否则浮层定位拿到 null 停在默认位置', () => {
+t('v1.22: live-embed 先记 lastEmbedRect（全屏退出复位要用）', () => {
   const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
   const start = main.indexOf("ipcMain.handle('live-embed'");
   const end = main.indexOf("\n// 主窗口移动/缩放", start);
@@ -660,9 +669,9 @@ t('v1.13.5: live-embed 时先记 lastEmbedRect，否则浮层定位拿到 null �
   // 只看代码行（跳过注释），否则注释里出现的 showOverlay(true) 会误判顺序
   const code = body.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
   const iRect = code.indexOf('lastEmbedRect = rect');
-  const iShow = code.indexOf('showOverlay(true)');
-  if (iShow < 0) throw new Error('live-embed 未显示浮层');
-  if (iRect < 0 || iRect > iShow) throw new Error('lastEmbedRect 赋值必须早于 showOverlay(true)');
+  const iCarrier = code.indexOf('const carrier = ensureEmbedCarrier(rect)');
+  if (iRect < 0 || iRect > iCarrier) throw new Error('lastEmbedRect 赋值必须早于 ensureEmbedCarrier');
+  if (!/showOverlay\(false\)/.test(code)) throw new Error('播放起来不应显示画面内浮层');
 });
 t('v1.13.5: 浮层专项自测脚本存在且覆盖定位/层级/IPC 三项', () => {
   const p = path.join(ROOT, 'tools', 'overlay_probe.js');
@@ -680,11 +689,14 @@ t('v1.13.6: 证书过期/自签名的站走白名单放宽校验，其余仍严�
   if (!/www\.huyaapi\.com/.test(main)) throw new Error('白名单缺虎牙域名');
   // 必须按域名精确匹配，不能全局关闭校验
   if (!/function isInsecureCertHost\(/.test(main)) throw new Error('缺 isInsecureCertHost 判定函数');
-  if (!/rejectUnauthorized\s*=\s*false/.test(main)) throw new Error('未设置 rejectUnauthorized=false');
-  // 只能在白名单命中时才放宽
-  const seg = main.slice(main.indexOf('function httpGet('), main.indexOf('function httpGet(') + 2500);
-  if (!/isInsecureCertHost\(url\.hostname\)/.test(seg)) throw new Error('放宽判定未挂在 httpGet 内');
-  if (!/mod === https/.test(seg)) throw new Error('放宽未限定 https');
+  // v1.14：放宽改在独立的 agentHttpsLoose 上设置（per-request TLS 选项会破坏 keep-alive 复用）
+  if (!/agentHttpsLoose/.test(main) || !/rejectUnauthorized:\s*false/.test(main)) {
+    throw new Error('未设置宽松证书 agent');
+  }
+  // 按域名分池：白名单走宽松池，其余走严格池
+  if (!/function agentFor\(/.test(main)) throw new Error('缺 agentFor 分池判定');
+  if (!/isInsecureCertHost\(urlObj\.hostname\)/.test(main)) throw new Error('分池未用白名单判定');
+  if (!/agentHttpsStrict/.test(main)) throw new Error('缺严格证书池');
 });
 t('v1.13.6: okhttp/3.15 归一化为浏览器 UA（虎牙在该 UA 下会超时）', () => {
   const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
@@ -733,6 +745,144 @@ t('v1.13.7: 提供 CDP 自动化测试钩子与浮层排障接口', () => {
   for (const f of ['tools/overlay_mouse_probe.js', 'tools/overlay_click_probe.js']) {
     if (!fs.existsSync(path.join(ROOT, f))) throw new Error('缺 ' + f);
   }
+});
+
+// ---- v1.14：连接池 / 分类聚合 / 首页刷新 ----
+t('v1.14: HTTP 连接池 keep-alive，且按证书策略分池', () => {
+  const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
+  if (!/keepAlive:\s*true/.test(main)) throw new Error('未开启 keep-alive');
+  if (!/agentHttpsStrict/.test(main) || !/agentHttpsLoose/.test(main) || !/agentHttp/.test(main)) {
+    throw new Error('未分严格/宽松/HTTP 三个池');
+  }
+  if (!/agent:\s*agentFor\(url\)/.test(main)) throw new Error('httpGet 未使用连接池');
+  // 连接池下不能再发 Connection: close，否则复用失效
+  const seg = main.slice(main.indexOf('function httpGet('), main.indexOf('function httpGet(') + 600);
+  if (/'Connection':\s*'close'/.test(seg)) throw new Error('仍发 Connection: close，keep-alive 失效');
+});
+t('v1.14: 分类聚合并发受限且够数早停', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  if (!/async function fetchChildrenCapped\(/.test(app)) throw new Error('缺受限聚合函数');
+  const start = app.indexOf('async function fetchChildrenCapped(');
+  const end = app.indexOf('// 取分类资源', start);
+  const body = app.slice(start, end);
+  // v1.20：并发由 6 降到 4 并加 80ms 错峰 —— 实测闪电影视对并发敏感会被限流
+  if (!/Math\.min\(4,\s*total\)/.test(body)) throw new Error('并发上限不是 4');
+  if (!/setTimeout\(r, 80\)/.test(body)) throw new Error('聚合请求缺错峰间隔');
+  if (!/out\.length >= enough/.test(body)) throw new Error('未够数早停');
+  if (!/fetchChildrenCapped\(site, children/.test(app)) throw new Error('fetchCategoryList 未用受限聚合');
+});
+t('v1.14: 首页分类不等同步 retry，后台刷新有冷却锁', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  if (/const retry = await cmsGet\(join\(base, \{ ac: 'list' \}\)/.test(app)) {
+    throw new Error('仍有阻塞首屏的同步分类 retry');
+  }
+  if (!/refreshHomeInBackground\._last/.test(app) || !/refreshHomeInBackground\._inflight/.test(app)) {
+    throw new Error('后台刷新缺冷却/inflight 锁');
+  }
+});
+
+// ---- v1.14：渐进式搜索 ----
+t('v1.14: 搜索为渐进式，快站返回即渲染不等最慢站', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  const start = app.indexOf('async function doSearch');
+  const end = app.indexOf('\n// ---------- live ----------', start);
+  const body = app.slice(start, end);
+  if (!/const render = \(final\)/.test(body)) throw new Error('缺增量渲染闭包');
+  if (!/render\(false\)/.test(body)) throw new Error('单站完成后未增量渲染');
+  if (/Promise\.all\(jobs\)/.test(body)) throw new Error('仍在用 Promise.all 等齐所有站');
+  if (!/doSearch\._token/.test(body)) throw new Error('缺搜索 token 防旧结果回写');
+  if (!/setTimeout\(\(\) => \{[\s\S]{0,300}?render\(true\)/.test(body)) {
+    throw new Error('缺 12s 总兜底收尾');
+  }
+});
+
+// ---- v1.14：真续播 + 点播失效自动换线 ----
+t('v1.14: 历史点击带续播位点进入详情（pos/ep/src）', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  if (!/state\.pendingResume\s*=\s*item\.pos\s*>\s*0/.test(app)) throw new Error('历史点击未写入 pendingResume');
+  if (!/resume\.ep/.test(app) || !/resume\.src/.test(app)) throw new Error('续播未定位集/线路');
+  if (!/v\.currentTime\s*=\s*target/.test(app)) throw new Error('播放器未 seek 到续播位点');
+});
+t('v1.14: 进度写历史时记录集名与线路名', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  if (!/h\.src\s*=\s*srcName/.test(app)) throw new Error('未记录线路名 src');
+  if (!/h\.ep\s*=\s*epName/.test(app)) throw new Error('未记录集名 ep');
+});
+t('v1.14: 换线按集名匹配同一集，且 triedSrc 防死循环', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  const start = app.indexOf('function vodAutoNextLine(');
+  const end = app.indexOf('function playEpisode(', start);
+  const body = app.slice(start, end);
+  if (!/tried\.add\((?:badIdx|cp\.srcIdx)/.test(body)) throw new Error('未把当前线路标记为已试');
+  if (!/e\.name === epName/.test(body)) throw new Error('未按集名匹配同一集');
+  if (!/!tried\.has\(i\)/.test(body)) throw new Error('未过滤已试线路（会死循环）');
+});
+t('v1.14: HLS fatal 耗尽与直链 error 都接了自动换线', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  const hls = app.slice(app.indexOf('function makeM3u8Loader('), app.indexOf('function destroyArt('));
+  if (!/vodAutoNextLine\(\)/.test(hls)) throw new Error('HLS fatal 未接换线');
+  if (!/addEventListener\('error'/.test(app.slice(app.indexOf('function playEpisode(')))) {
+    throw new Error('直链 error 未接换线');
+  }
+});
+t('v1.14: 无其它线路时 vodAutoNextLine 安全返回 false', () => {
+  const fn = sandbox.window.__msSelfTest.vodAutoNextLine;
+  ST().currentPlay = { title: 't', episodes: [{ name: 'e1', url: 'http://x/a.m3u8' }], idx: 0 };
+  if (fn() !== false) throw new Error('无 allSources 时应返回 false');
+  ST().currentPlay = { title: 't', allSources: [{ name: 'L1', eps: [{ name: 'e1', url: 'http://x/a.m3u8' }] }], srcIdx: 0, epName: 'e1' };
+  if (fn() !== false) throw new Error('单线路时应返回 false');
+});
+
+// ---- v1.17：失败源降级 + 配置四态 + 详情落盘 ----
+t('v1.17: 失败源降级机制已接入（BENCH 常量 + benchActive 过滤 + 记失败）', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  if (!/FAILED_ROUNDS:\s*3/.test(app) || !/REST_MS:\s*30 \* 60 \* 1000/.test(app)) throw new Error('BENCH 参数缺失');
+  if (!/sites = benchActive\(sites, 'search'\)/.test(app)) throw new Error('搜索未过滤休息源');
+  if (!/okSites > 0\) failedSites\.forEach/.test(app)) throw new Error('未按「有站成功才记失败」判定');
+  if (!/benchAnswered\(site\.key, 'search'\)/.test(app)) throw new Error('成功站未清零');
+});
+t('v1.17: 配置四态判定接入 switchLine（网络失败/拒绝保留配置）', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  if (!/function classifyCfgRefresh/.test(app)) throw new Error('缺四态判定函数');
+  const seg = app.slice(app.indexOf('async function switchLine()'), app.indexOf('async function expandSubscription'));
+  if (!/UNREACHABLE/.test(seg) || !/已保留当前配置/.test(seg)) throw new Error('switchLine 未做失败降级提示');
+});
+t('v1.17: 详情落盘缓存（精简字段 + TTL + 历史秒起播）', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  if (!/DETAIL_DISK\s*=\s*\{/.test(app) || !/MAX:\s*40/.test(app)) throw new Error('详情缓存常量缺失');
+  if (!/DETAIL_FIELDS/.test(app)) throw new Error('未精简字段');
+  if (!/const disk = detailDiskGet\(site, id\)/.test(app)) throw new Error('openDetail 未用落盘缓存');
+  if (!/detailDiskPut\(site, id, v\)/.test(app)) throw new Error('fetchDetail 未写落盘缓存');
+});
+t('v1.18: hls.js 1.7.4 + mpegts.js 1.8.2 懒加载就位', () => {
+  const hls = fs.readFileSync(path.join(ROOT, 'vendor/hls.min.js'), 'utf8');
+  const mpeg = fs.readFileSync(path.join(ROOT, 'vendor/mpegts.min.js'), 'utf8');
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  if (!/1\.7\.4/.test(hls)) throw new Error('hls.js 不是 1.7.4');
+  if (!/1\.8\.2/.test(mpeg)) throw new Error('mpegts.js 不是 1.8.2');
+  if (!/window\.__ensureFlvLibs/.test(html)) throw new Error('缺 FLV 懒加载入口');
+  if (/requestIdleCallback\(function \(\) \{ window\.__ensureFlvLibs/.test(html)) throw new Error('FLV 库被塞进首屏预加载');
+});
+t('v1.18: 点播 Referer 生产者已接通', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  if (!/function siteReferer/.test(app)) throw new Error('缺 siteReferer');
+  if (!/e\.referer = referer/.test(app)) throw new Error('ep 未带 referer');
+  if (!/state\.currentPlay\.referer = ep\.referer/.test(app)) throw new Error('播放状态未接收 referer');
+});
+t('v1.18: FLV 点播 customType 与系统播放器兜底', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  if (!/function makeFlvLoader/.test(app)) throw new Error('缺 makeFlvLoader');
+  if (!/customType = \{ flv: makeFlvLoader \}/.test(app)) throw new Error('FLV 未挂 customType');
+  if (!/function fallbackToExternalPlayer/.test(app)) throw new Error('缺系统播放器兜底');
+});
+t('v1.18: 换线按健康度排序，probe-stream 用浏览器 UA', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  const fn = app.slice(app.indexOf('function vodAutoNextLine('), app.indexOf('function playEpisode('));
+  if (!/function vodLineScore/.test(app) || !/order\.sort/.test(fn)) throw new Error('换线未按健康度排序');
+  const main = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
+  const at = main.indexOf("ipcMain.handle('probe-stream'");
+  const seg = main.slice(at, at + 1800);
+  if (!/DEFAULT_UA/.test(seg) || /'User-Agent':\s*'okhttp\/3\.15'/.test(seg)) throw new Error('probe-stream 仍在用 okhttp UA');
 });
 
 chain.then(() => {

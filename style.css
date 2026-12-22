@@ -223,6 +223,8 @@ body.light .live-external{background:radial-gradient(circle at 50% 40%, #eef2fb 
   padding:5px 10px; font-size:12px; cursor:pointer; outline:none;}
 .mini-btn:hover{border-color:var(--accent2); color:#fff;}
 .mini-btn:disabled{opacity:.5; cursor:default;}
+/* v1.22：全屏态高亮区外「退出全屏」按钮 */
+.mini-btn.on{border-color:var(--accent); color:#fff; background:rgba(255,92,122,.18);}
 .live-ch.dead{opacity:.42;}
 .live-ch.dead small{color:var(--accent2);}
 .live-more{padding:7px 10px; margin-top:4px; font-size:12px; color:var(--accent2);

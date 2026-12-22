@@ -4,6 +4,13 @@
 
 ## 版本
 
+### v1.22.0
+- **修直播「全屏」按钮点了画面不变**：内嵌 mpv 是承载窗口的 `--wid` 子窗口，承载窗口尺寸恰好等于播放区；旧实现给 mpv 发 `set fullscreen yes` 会被父窗口裁回播放区。改为新增 `live-embed-fullscreen` IPC，让承载窗口按显示器 `bounds` 铺满 + 主窗口一起进全屏，mpv 子窗口随 `WM_SIZE` 自动全屏；Esc（`leave-full-screen`）与双击画面都能退出，区外按钮同步显示「退出全屏」。
+- **按用户要求把按钮移出画面**：不再创建/显示贴在画面右下角的浮层，全屏/小窗按钮常显在播放区下方的区外工具栏（原生子窗口盖住区内 DOM，浮层既挡画面又在全屏时失效）。
+- **修部分分类「更多」页无法翻页**：`loadCategoryPage` 原本只在「全部资源」分支渲染翻页按钮，带 `tid` 的具体分类只显示一行说明；且 `fetchCategoryList` 丢掉了 `pagecount/total`。现新增 `fetchCategoryPage()` 返回分页信息、统一 `renderCatPager()`，聚合结果明确标注不支持翻页，翻页后回到内容顶部。
+- **修 `$$` 忽略作用域参数**：定义为 `(s) => document.querySelectorAll(s)`，但 20+ 处调用传了第二个容器参数并被静默忽略，导致误绑定文档内其它同名节点（点集数/删历史可能串行）。
+- 测试：smoke 71/71、v120 51/51（版本断言改为「不低于」）、**v122 44/44**（新增专项）；三处 IPC 链路（main/preload/app）与 21 文件 asar integrity 均校验通过。
+
 ### v1.21.0
 - **真·便携版**：拷到别的电脑就能用。修掉「本机好用、换机即空壳」的三重叠加根因：① 数据目录不再回落 `D:\MediaShell\userdata`，便携版只跟 exe 走（`PORTABLE_EXECUTABLE_DIR` → exe 同级 `userdata`，不可写时退 `%LOCALAPPDATA%\MediaShell`）；② 内置 mpv 到 `resources/players`，不再依赖本机绝对路径；③ 首启从 `resources/seed` 播种订阅与设置。
 - 新增 `seedUserData()`、`ensureWritableDir()`；`electron-builder.yml` 增加 `extraResources`；`scripts/test_datadir_v1201.js` 7/7。

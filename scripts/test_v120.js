@@ -192,7 +192,9 @@ ok('httpGet 有硬墙钟超时（body 卡住也会超时）', /armHard\(left\)/.
 ok('resolveCatTids 四路候选齐全', /真实子孙链/.test(appSrc) && /语义表精确名/.test(appSrc) && /启发式兄弟/.test(appSrc) && /兜底/.test(appSrc));
 ok('PARENT_GROUPS 补了「电视剧」', /parent: '电视剧'/.test(appSrc));
 ok('fetchCategoryList 改用通用候选', /resolveCatTids\(site, catName/.test(appSrc));
-ok('版本升到 1.20.2', /"version": "1\.20\.2"/.test(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')));
+// v1.22：原来写死 === 1.20.2，后续版本每次升级都会误报 FAIL；改为「不低于」
+const pkgVer = (fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8').match(/"version":\s*"(\d+)\.(\d+)\.(\d+)"/) || []).slice(1).map(Number);
+ok('版本不低于 1.20.2', pkgVer.length === 3 && (pkgVer[0] * 10000 + pkgVer[1] * 100 + pkgVer[2]) >= 12002);
 
 // ---------- 6. v1.20.1 数据目录解析（便携版不落 %TEMP%） ----------
 const mainSrc1201 = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
