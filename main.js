@@ -853,6 +853,14 @@ function parseEmbedIpc(buf) {
       embedPending.delete(obj.request_id);
       try { r(obj); } catch (e) {}
     }
+    // v1.24：mpv 播放结束/断流事件 → 渲染层据此自动换源。
+    // quit/stop/redirect 是主动停播或 mpv 内部重定向，不算线路故障。
+    if (obj && obj.event === 'end-file' && win && !win.isDestroyed()) {
+      const reason = String(obj.reason || '');
+      if (reason !== 'quit' && reason !== 'stop' && reason !== 'redirect') {
+        try { win.webContents.send('live-embed-event', { event: 'end-file', reason }); } catch (e) {}
+      }
+    }
   }
 }
 

@@ -2601,6 +2601,10 @@ let liveState = {
   paused: false,    // 内嵌播放的暂停状态
   fullscreen: false,// 内嵌播放的全屏状态
   pip: false,       // v1.13.1：内嵌播放是否处于画中画（小窗）模式
+  autoSwitch: loadLS('ms_live_auto_switch', true) !== false,  // v1.24：直播断流自动换源（默认开）
+  _switchUntil: 0,  // v1.24：自动换源冷却窗口，避免旧 mpv 事件/轮询重复触发
+  _playToken: 0,    // v1.24：每次开播递增，丢弃上一次播放的迟到事件
+  _idleStreak: 0,
   // v1.13：线路健康缓存（参考 TVBox live-health.json），按 URL 存 {ok, ts}，避免每次进直播页全量重探
   health: loadLS('ms_live_health_v1', {}),
 };
@@ -2621,11 +2625,13 @@ function saveLiveSettings() {
   saveLS('ms_live_decoder', liveState.decoder);
   saveLS('ms_live_player', liveState.player);
   saveLS('ms_live_collapsed', liveState.collapsed);
+  saveLS('ms_live_auto_switch', liveState.autoSwitch);
   // 同步到主进程设置，跨重启保留
   saveSettings({
     liveTimeout: liveState.timeoutSec,
     liveDecoder: liveState.decoder,
     livePlayer: liveState.player,
+    liveAutoSwitch: liveState.autoSwitch,
   });
 }
 
@@ -2877,13 +2883,12 @@ function renderLive() {
           '<video id="liveVideo" playsinline class="hidden"></video>' +
           '<div class="live-external-panel">' +
             '<div class="live-external-icon">▶️</div>' +
-            '<div class="live-external-title">播放器未启动</div>' +
-            '<div class="live-external-desc">点左侧频道，即在下方播放区用 mpv 硬解播放（不弹窗）</div>' +
           '</div>' +
         '</div>' +
         // v1.12：播放区被原生承载窗口覆盖，区内 DOM 不可见 → 状态提示一律放到区外
+        // v1.24：移除常驻说明文字，只保留动态播放状态胶囊；故障/自动换源走短暂 toast
         '<div class="live-msgline">' +
-          '<span id="liveMsg" class="live-msg-inline">点左侧频道，即在下方播放区用 mpv 硬解播放（不弹窗）</span>' +
+          '<span id="liveMsg" class="live-msg-inline hidden"></span>' +
           '<span class="live-state-chip hidden" id="liveStateChip"></span>' +
         '</div>' +
         // v1.22：按钮移出画面，常显在播放区下方的文档流工具栏里。
@@ -2892,15 +2897,22 @@ function renderLive() {
         '<div class="live-tools" id="liveTools">' +
           '<button id="btnLiveFullscreen" class="mini-btn" title="全屏播放（或双击画面，Esc 退出）">⛶ 全屏</button>' +
           '<button id="btnLivePiP" class="mini-btn" title="画中画：把画面缩到右下角悬浮">⧉ 小窗</button>' +
+          '<label class="live-auto-switch" title="线路起不来或播放中断时，自动切到下一条线路"><input type="checkbox" id="swLiveAutoSwitch"' +
+            (liveState.autoSwitch ? ' checked' : '') + '> 自动换源</label>' +
         '</div>' +
         '<div class="live-lines" id="liveLines"></div>' +
-        '<div class="live-hint" id="liveHint">直播画面直接显示在本页播放区内（mpv 硬解、不弹窗）。同名频道的多条线路在上方切换。</div>' +
       '</section>' +
     '</div>';
   $('#liveChCount').textContent = '(' + liveState.channels.length + ')';
   renderLiveTree();
 
   $('#liveFilter').addEventListener('input', (e) => { liveState.filter = e.target.value.trim(); renderLiveTree(); });
+  const swAuto = $('#swLiveAutoSwitch');
+  if (swAuto) swAuto.onchange = (e) => {
+    liveState.autoSwitch = !!e.target.checked;
+    saveLiveSettings();
+    toast(liveState.autoSwitch ? '已开启直播自动换源' : '已关闭直播自动换源');
+  };
   $('#setDecoder').onchange = (e) => { liveState.decoder = e.target.value; saveLiveSettings(); toast('解码方式：' + e.target.selectedOptions[0].text); if (liveState.current) livePlay(liveState.lineIdx); };
   $('#setPlayer').onchange = (e) => {
     if (!e.target.value) { toast('未检测到播放器，请把 mpv 放到 D:\\MediaShellPlayers\\mpv.exe'); return; }
@@ -3100,18 +3112,44 @@ function liveUpdateStateChip(paused) {
 
 // 轮询内嵌 mpv 的真实状态：全屏/暂停由 mpv 自己说了算（比如用户按 ESC 退全屏），
 // 壳里的状态条必须跟着变，否则会误导用户。
+// v1.24：叠加断流检测 —— mpv 启动后并不代表视频真能播，死链会出现 core-idle=true /
+// eof-reached=true；据此自动切下一条线路（与 end-file 事件互补）。
 function startEmbedStatePoll() {
   stopEmbedStatePoll();
+  const startedAt = Date.now();
+  const token = liveState._playToken;
+  const graceMs = Math.max(5000, Math.min(20000, (liveState.timeoutSec || 8) * 1000));
+  liveState._idleStreak = 0;
   liveState._poll = setInterval(async () => {
-    if (!liveState.embedded || !MS.liveEmbedQuery) return;
+    if (!liveState.embedded || !liveState.playing || !MS.liveEmbedQuery) return;
+    if (token !== liveState._playToken) return;
+    if (Date.now() < liveState._switchUntil) return;  // 自动换源冷却期，避免重复触发
     try {
       // v1.22：全屏由承载窗口（父窗口）实现，读主进程状态而不是 mpv 的 fullscreen 属性
       const info = MS.liveEmbedInfo ? await MS.liveEmbedInfo() : null;
       if (info && info.fullscreen != null) liveState.fullscreen = !!info.fullscreen;
       if (info && info.pip != null) liveState.pip = !!info.pip;
-      const p = await MS.liveEmbedQuery('pause');
+      const [p, idle, eof] = await Promise.all([
+        MS.liveEmbedQuery('pause'),
+        MS.liveEmbedQuery('core-idle'),
+        MS.liveEmbedQuery('eof-reached'),
+      ]);
+      if (token !== liveState._playToken) return;
       if (p && p.value != null) liveState.paused = !!p.value;
       liveUpdateStateChip(liveState.paused);
+      if (!liveState.autoSwitch || liveState.paused) { liveState._idleStreak = 0; return; }
+      const dead = (eof && eof.value === true) || (idle && idle.value === true);
+      if (dead) {
+        liveState._idleStreak = (liveState._idleStreak || 0) + 1;
+        // 启动宽限期内 core-idle 连续 2 次(3s)即判死；播放中连续 3 次(4.5s)才判死，抗短暂缓冲
+        const need = Date.now() - startedAt < graceMs ? 2 : 3;
+        if (liveState._idleStreak >= need) {
+          liveAutoNextLine(liveState.current, liveState.lineIdx, liveState._autoTried, '播放中断');
+          stopEmbedStatePoll();
+        }
+      } else {
+        liveState._idleStreak = 0;
+      }
     } catch (e) {}
   }, 1500);
 }
@@ -3229,6 +3267,17 @@ function bindLiveControls() {
       liveUpdateStateChip(liveState.paused);
     });
   }
+  // v1.24：mpv 断流/播放结束（非主动停播）→ 自动换下一条线路
+  if (MS.onLiveEmbedEvent) {
+    MS.onLiveEmbedEvent((ev) => {
+      if (!ev || ev.event !== 'end-file') return;
+      if (!liveState.autoSwitch || !liveState.playing || !liveState.embedded) return;
+      if (Date.now() < liveState._switchUntil) return;
+      const ch = liveState.current;
+      if (!ch || ch.urls.length < 2) return;
+      liveAutoNextLine(ch, liveState.lineIdx, liveState._autoTried, '播放中断(' + (ev.reason || 'eof') + ')');
+    });
+  }
   // Esc 兜底（Electron 的 leave-full-screen 与这里都幂等，不会双切）
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && liveState.fullscreen) liveToggleFullscreen();
@@ -3238,15 +3287,19 @@ function bindLiveControls() {
   v.addEventListener('pause', () => { if (liveState.playing) liveFlashIcon(true); });
 }
 
+// v1.24：直播页不再常驻说明/状态文字，统一走 2.2s 自动消失的 toast
 function liveShowMsg(text) {
-  const msg = $('#liveMsg'); if (!msg) return;
-  msg.textContent = text; msg.classList.remove('hidden');
+  toast(text);
 }
 function livePlayChannel(ch, lineIdx, tried) {
   liveStop();
   // v1.13：失败自动换线——tried 记录本次已尝试的线路下标，避免来回死循环
+  // v1.24：把 tried 挂到 liveState，让断流轮询/end-file 触发的换线也共享同一份累积集合
   tried = tried || new Set();
+  liveState._autoTried = tried;
   tried.add(lineIdx);
+  liveState._playToken = (liveState._playToken || 0) + 1;
+  liveState._idleStreak = 0;
   liveState.current = ch;
   liveState.lineIdx = lineIdx;
   const now = $('#liveNow'); if (now) now.textContent = ch.name;
@@ -3289,6 +3342,11 @@ function livePlayChannel(ch, lineIdx, tried) {
       liveShowMsg('已在播放区播放：' + ch.name + ' · 线路' + (lineIdx + 1) + '（mpv 硬解内嵌）');
       return;
     }
+    // v1.24：内嵌启动失败先自动换线，别急着退到独立窗口（失败线路独立窗口也多半打不开）
+    if (liveState.autoSwitch && tried.size < ch.urls.length) {
+      liveAutoNextLine(ch, lineIdx, tried, '内嵌启动失败：' + ((r && r.error) || '未知原因'));
+      return;
+    }
     // 回退：独立窗口播放
     liveState.embedded = false;
     const panel = $('.live-external-panel');
@@ -3309,6 +3367,17 @@ function livePlayChannel(ch, lineIdx, tried) {
 // v1.13：线路启动失败时自动切下一条可用线路（TVBox「video:error → 自动换线」的壳内版本）。
 // 标记坏线 → 从缓存/已探结果里挑下一条 good → 递归重试；全部试完才停留在错误提示。
 function liveAutoNextLine(ch, badIdx, tried, reason) {
+  if (!ch || !ch.urls || !ch.urls.length) return;
+  if (!liveState.autoSwitch) {
+    liveShowMsg('线路' + (badIdx + 1) + '不可用：' + reason);
+    return;
+  }
+  // v1.24：沿用当前播放会话的已试集合，单向推进，不在坏线之间来回跳
+  tried = tried || liveState._autoTried || new Set();
+  liveState._autoTried = tried;
+  tried.add(badIdx);
+  // v1.24：换源冷却窗口，屏蔽旧 mpv 的迟到 end-file 事件与轮询重复判死
+  liveState._switchUntil = Date.now() + 3000;
   markLineHealth(ch, ch.urls[badIdx], false);
   // 优先未试过且缓存认为可用的线路，其次任意未试过的线路
   const order = ch.urls.map((u, i) => i).filter((i) => !tried.has(i));
@@ -4172,6 +4241,12 @@ window.__msSelfTest = {
   markLineHealth: markLineHealth,
   probeChannelLazy: probeChannelLazy,
   liveAutoNextLine: liveAutoNextLine,
+  // v1.24：直播断流自动换源
+  startEmbedStatePoll: startEmbedStatePoll,
+  stopEmbedStatePoll: stopEmbedStatePoll,
+  livePlayChannel: livePlayChannel,
+  bindLiveControls: bindLiveControls,
+  saveLiveSettings: saveLiveSettings,
   // v1.14：点播续播 + 自动换线 + 渐进式搜索
   vodAutoNextLine: vodAutoNextLine,
   openPlayer: openPlayer,

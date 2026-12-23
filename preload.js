@@ -5,6 +5,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 let overlayActionHandler = null;
 // v1.22：内嵌全屏状态（Esc 退出时主进程通知）的单例 handler
 let embedFsHandler = null;
+// v1.24：内嵌 mpv 播放事件（end-file）的单例 handler
+let embedEventHandler = null;
 
 contextBridge.exposeInMainWorld('MediaShell', {
   // ---- 用户配置存储（订阅 / 设置 / 备份 / 重置）----
@@ -48,6 +50,15 @@ contextBridge.exposeInMainWorld('MediaShell', {
     }
     embedFsHandler = (_e, on) => { try { cb(!!on); } catch (err) {} };
     ipcRenderer.on('live-embed-fullscreen-changed', embedFsHandler);
+  },
+  // v1.24：mpv 断流/播放结束 → 渲染层自动换源（单例订阅，避免重复进直播页累积）
+  onLiveEmbedEvent: (cb) => {
+    if (typeof cb !== 'function') return;
+    if (embedEventHandler) {
+      try { ipcRenderer.removeListener('live-embed-event', embedEventHandler); } catch (e) {}
+    }
+    embedEventHandler = (_e, payload) => { try { cb(payload || {}); } catch (err) {} };
+    ipcRenderer.on('live-embed-event', embedEventHandler);
   },
   // v1.13.5：右下角浮层按钮 → 主窗口渲染层（'fullscreen' | 'pip'）
   // v1.13.7：原来每次调用都 ipcRenderer.on 注册一个新监听且永不移除，

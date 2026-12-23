@@ -108,7 +108,13 @@ ok('订阅主进程全屏状态变更', /MS\.onLiveEmbedFullscreenChanged/.test(
 ok('live-embed-info 返回 fullscreen/pip', /fullscreen: embedFullscreen,   \/\/ v1\.22/.test(main) && /pip: embedPip,/.test(main));
 
 // ---------- 4. 版本号 ----------
-ok('版本升到 1.22.0', /"version": "1\.22\.0"/.test(read('package.json')) && /"version": "1\.22\.0"/.test(read('package.build.json')));
+ok('版本不低于 1.22.0', (() => {
+  const ge = (p) => {
+    const m = read(p).match(/"version":\s*"(\d+)\.(\d+)\.(\d+)"/);
+    return !!m && (+m[1] > 1 || (+m[1] === 1 && (+m[2] > 22 || (+m[2] === 22 && +m[3] >= 0))));
+  };
+  return ge('package.json') && ge('package.build.json');
+})());
 
 console.log('\n通过 ' + pass + ' / ' + (pass + fail));
 process.exit(fail ? 1 : 0);
