@@ -15,6 +15,7 @@
       <button class="tab active" data-view="home">首页</button>
       <button class="tab" data-view="search">搜索</button>
       <button class="tab" data-view="live">直播</button>
+      <button class="tab" data-view="follow">追剧<span id="followBadge" class="tab-badge hidden">0</span></button>
       <button class="tab" data-view="favorite">收藏</button>
       <button class="tab" data-view="history">历史</button>
     </nav>
@@ -216,6 +217,20 @@
         <div class="set-row">
           <span>播放偏好</span>
           <span class="muted" style="font-size:11px">音量 / 静音 / 倍速会自动记住，下次播放沿用</span>
+        </div>
+      </div>
+
+      <div class="set-group">
+        <div class="set-title">追剧提醒</div>
+        <div class="set-row">
+          <span>后台检查更新</span>
+          <label class="switch"><input type="checkbox" id="swFollowNotify" checked><i></i></label>
+          <span class="muted" style="font-size:11px">首页常驻时每 6 小时检查一次，每次 1 部</span>
+        </div>
+        <div class="set-row">
+          <span>立即检查</span>
+          <button id="btnFollowCheck" class="ghost-btn">🔍 检查追剧更新</button>
+          <span class="muted" id="followCheckMsg"></span>
         </div>
       </div>
 

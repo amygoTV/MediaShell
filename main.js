@@ -8,7 +8,7 @@ try {
       'utf8');
   }
 } catch (e) {}
-const { app, BrowserWindow, ipcMain, shell, dialog, session, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, session, Menu, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -1309,6 +1309,15 @@ ipcMain.handle('stop-all-players', async () => { killExternalPlayer(); closeEmbe
 
 // ---- version --------------------------------------------------------------
 ipcMain.handle('app-version', async () => app.getVersion());
+// v1.23：追剧更新原生通知（静音系统通知，不抢焦点）
+ipcMain.handle('notify', async (_e, opts) => {
+  try {
+    const o = opts || {};
+    if (!Notification || !Notification.isSupported()) return { ok: false, error: 'unsupported' };
+    new Notification({ title: String(o.title || '影视舱'), body: String(o.body || ''), silent: true }).show();
+    return { ok: true };
+  } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+});
 
 // ---- Stream proxy: bypass CORS for IPTV / HLS ------------------------------
 // 根因：绝大多数 IPTV 源不返回 Access-Control-Allow-Origin，Chromium 渲染进程

@@ -47,9 +47,9 @@ ok('$$ 在 root 上查询（不再固定 document）', /\$\$ = \(s, root\) => Ar
 }
 
 // ---------- 2. 分类分页 ----------
-ok('fetchCategoryPage 返回 pagecount/total', /async function fetchCategoryPage\(site, tid, pg\)/.test(app) && /pagecount: Number\(d\.pagecount/.test(app));
+ok('fetchCategoryPage 返回 pagecount/total', /async function fetchCategoryPage\(site, tid, pg, full\)/.test(app) && /pagecount: Number\(d\.pagecount/.test(app));
 ok('fetchCategoryList 保持返回数组（兼容 fetchCategoryByName）', /async function fetchCategoryList\(site, tid, pg\)[\s\S]{0,160}\.list;/.test(app));
-ok('子类聚合标记 aggregated 且不提供翻页', /aggregated: true/.test(app) && /if \(page\.aggregated\)/.test(app) && /该结果不支持翻页/.test(app));
+ok('子类聚合标记 aggregated 且不提供翻页（v1.23 改为全量加载下滑查看）', /aggregated: true/.test(app) && /if \(page\.aggregated\)/.test(app) && /renderAggregatedAll\(/.test(app));
 ok('统一分页控件 renderCatPager', /function renderCatPager\(pager, pg, total, totalNum, note, onChange\)/.test(app));
 ok('具体分类分支也调用 renderCatPager', /const note = tid == null \? '' : '分类ID '/.test(app) && /renderCatPager\(pager, pg, page\.pagecount/.test(app));
 ok('翻页后回到内容区顶部', /c\.scrollTop = 0/.test(app));

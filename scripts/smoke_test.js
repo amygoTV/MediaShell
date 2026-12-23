@@ -566,8 +566,9 @@ t('v1.13.3: doSearch 多站并发搜索，不再只搜 state.site 单站', () =>
   const end = app.indexOf('\n// ---------- live ----------', start);
   const body = app.slice(start, end > 0 ? end : undefined);
   if (!/state\.sites\s*\|\|\s*\[\]/.test(body)) throw new Error('doSearch 未遍历 state.sites');
-  // v1.14 起改为渐进式：sites.forEach 并发发出，谁先回先渲染，不再 Promise.all 等最慢站
-  if (!/sites\.forEach\(/.test(body) || !/onSite\(s,/.test(body)) throw new Error('未做多站并发搜索');
+  // v1.14 起改为渐进式：sites.forEach 生成任务，谁先回先渲染，不再 Promise.all 等最慢站
+  // v1.23 拼音模式扩展为「候选词 × 站点」，故 onSite 首个参数是变量 site/t.site
+  if (!/sites\.forEach\(/.test(body) || !/onSite\(/.test(body)) throw new Error('未做多站并发搜索');
   if (!/seenApi\[api\]/.test(body)) throw new Error('未按 api 去重站点');
   if (!/__siteKey/.test(body)) throw new Error('搜索结果未标记来源站');
   if (!/seenVod\[k\]/.test(body)) throw new Error('多站结果未去重');
@@ -791,7 +792,7 @@ t('v1.14: 搜索为渐进式，快站返回即渲染不等最慢站', () => {
   if (!/render\(false\)/.test(body)) throw new Error('单站完成后未增量渲染');
   if (/Promise\.all\(jobs\)/.test(body)) throw new Error('仍在用 Promise.all 等齐所有站');
   if (!/doSearch\._token/.test(body)) throw new Error('缺搜索 token 防旧结果回写');
-  if (!/setTimeout\(\(\) => \{[\s\S]{0,300}?render\(true\)/.test(body)) {
+  if (!/setTimeout\(finish,\s*pyMode \? 20000 : 12000\)/.test(body)) {
     throw new Error('缺 12s 总兜底收尾');
   }
 });
@@ -838,7 +839,7 @@ t('v1.17: 失败源降级机制已接入（BENCH 常量 + benchActive 过滤 + �
   const app = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
   if (!/FAILED_ROUNDS:\s*3/.test(app) || !/REST_MS:\s*30 \* 60 \* 1000/.test(app)) throw new Error('BENCH 参数缺失');
   if (!/sites = benchActive\(sites, 'search'\)/.test(app)) throw new Error('搜索未过滤休息源');
-  if (!/okSites > 0\) failedSites\.forEach/.test(app)) throw new Error('未按「有站成功才记失败」判定');
+  if (!/okSiteKeys\.size > 0\) failedSites\.forEach/.test(app)) throw new Error('未按「有站成功才记失败」判定');
   if (!/benchAnswered\(site\.key, 'search'\)/.test(app)) throw new Error('成功站未清零');
 });
 t('v1.17: 配置四态判定接入 switchLine（网络失败/拒绝保留配置）', () => {

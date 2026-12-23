@@ -79,4 +79,6 @@ contextBridge.exposeInMainWorld('MediaShell', {
     } catch (e) { return u; }
   },
   appVersion: () => ipcRenderer.invoke('app-version'),
+  // v1.23：追剧更新原生通知
+  notify: (opts) => ipcRenderer.invoke('notify', opts),
 });

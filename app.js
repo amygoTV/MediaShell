@@ -18,6 +18,7 @@ const state = {
   catCache: {},      // v1.20：分类结果内存缓存（5 分钟 TTL），避免反复打站触发限流
   favorites: loadLS('ms_favorites', []),
   history: loadLS('ms_history', []),
+  follow: loadLS('ms_follow', []),   // v1.23：追剧列表（有更新提醒）
   playerHls: null,
   // v1.13：点播播放器改为 ArtPlayer（参考 TVBox Desktop），artHls 是被 customType 创建的 hls 实例
   art: null,
@@ -38,6 +39,85 @@ function toast(msg) {
 }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function isCMS(site) { return /^https?:\/\//i.test(String(site.api || '')); }
+// v1.23: GB2312 一级汉字(3755字)拼音首字母分组表，按区位分界生成，未收录字记 ? 通配
+const PY_GROUPS = {
+  "A": "啊阿埃挨哎唉哀皑癌蔼矮艾碍爱隘鞍氨安俺按暗岸胺案肮昂盎凹敖熬翱袄傲奥懊澳",
+  "B": "芭捌扒叭吧笆八疤巴拔跋靶把耙坝霸罢爸白柏百摆佰败拜稗斑班搬扳般颁板版扮拌伴瓣半办绊邦帮梆榜膀绑棒磅蚌镑傍谤苞胞包褒剥薄雹保堡饱宝抱报暴豹鲍爆杯碑悲卑北辈背贝钡倍狈备惫焙被奔苯本笨崩绷甭泵蹦迸逼鼻比鄙笔彼碧蓖蔽毕毙毖币庇痹闭敝弊必辟壁臂避陛鞭边编贬扁便变卞辨辩辫遍标彪膘表鳖憋别瘪彬斌濒滨宾摈兵冰柄丙秉饼炳病并玻菠播拨钵波博勃搏铂箔伯帛舶脖膊渤泊驳捕卜哺补埠不布步簿部怖",
+  "C": "擦猜裁材才财睬踩采彩菜蔡餐参蚕残惭惨灿苍舱仓沧藏操糙槽曹草厕策侧册测层蹭插叉茬茶查碴搽察岔差诧拆柴豺搀掺蝉馋谗缠铲产阐颤昌猖场尝常长偿肠厂敞畅唱倡超抄钞朝嘲潮巢吵炒车扯撤掣彻澈郴臣辰尘晨忱沉陈趁衬撑称城橙成呈乘程惩澄诚承逞骋秤吃痴持匙池迟弛驰耻齿侈尺赤翅斥炽充冲虫崇宠抽酬畴踌稠愁筹仇绸瞅丑臭初出橱厨躇锄雏滁除楚础储矗搐触处揣川穿椽传船喘串疮窗幢床闯创吹炊捶锤垂春椿醇唇淳纯蠢戳绰疵茨磁雌辞慈瓷词此刺赐次聪葱囱匆从丛凑粗醋簇促蹿篡窜摧崔催脆瘁粹淬翠村存寸磋撮搓措挫错",
+  "D": "搭达答瘩打大呆歹傣戴带殆代贷袋待逮怠耽担丹单郸掸胆旦氮但惮淡诞弹蛋当挡党荡档刀捣蹈倒岛祷导到稻悼道盗德得的蹬灯登等瞪凳邓堤低滴迪敌笛狄涤翟嫡抵底地蒂第帝弟递缔颠掂滇碘点典靛垫电佃甸店惦奠淀殿碉叼雕凋刁掉吊钓调跌爹碟蝶迭谍叠丁盯叮钉顶鼎锭定订丢东冬董懂动栋侗恫冻洞兜抖斗陡豆逗痘都督毒犊独读堵睹赌杜镀肚度渡妒端短锻段断缎堆兑队对墩吨蹲敦顿囤钝盾遁掇哆多夺垛躲朵跺舵剁惰堕",
+  "E": "蛾峨鹅俄额讹娥恶厄扼遏鄂饿恩而儿耳尔饵洱二贰",
+  "F": "发罚筏伐乏阀法珐藩帆番翻樊矾钒繁凡烦反返范贩犯饭泛坊芳方肪房防妨仿访纺放菲非啡飞肥匪诽吠肺废沸费芬酚吩氛分纷坟焚汾粉奋份忿愤粪丰封枫蜂峰锋风疯烽逢冯缝讽奉凤佛否夫敷肤孵扶拂辐幅氟符伏俘服浮涪福袱弗甫抚辅俯釜斧脯腑府腐赴副覆赋复傅付阜父腹负富讣附妇缚咐",
+  "G": "噶嘎该改概钙盖溉干甘杆柑竿肝赶感秆敢赣冈刚钢缸肛纲岗港杠篙皋高膏羔糕搞镐稿告哥歌搁戈鸽胳疙割革葛格蛤阁隔铬个各给根跟耕更庚羹埂耿梗工攻功恭龚供躬公宫弓巩汞拱贡共钩勾沟苟狗垢构购够辜菇咕箍估沽孤姑鼓古蛊骨谷股故顾固雇刮瓜剐寡挂褂乖拐怪棺关官冠观管馆罐惯灌贯光广逛瑰规圭硅归龟闺轨鬼诡癸桂柜跪贵刽辊滚棍锅郭国果裹过",
+  "H": "哈骸孩海氦亥害骇酣憨邯韩含涵寒函喊罕翰撼捍旱憾悍焊汗汉夯杭航壕嚎豪毫郝好耗号浩呵喝荷菏核禾和何合盒貉阂河涸赫褐鹤贺嘿黑痕很狠恨哼亨横衡恒轰哄烘虹鸿洪宏弘红喉侯猴吼厚候后呼乎忽瑚壶葫胡蝴狐糊湖弧虎唬护互沪户花哗华猾滑画划化话槐徊怀淮坏欢环桓还缓换患唤痪豢焕涣宦幻荒慌黄磺蝗簧皇凰惶煌晃幌恍谎灰挥辉徽恢蛔回毁悔慧卉惠晦贿秽会烩汇讳诲绘荤昏婚魂浑混豁活伙火获或惑霍货祸",
+  "J": "击圾基机畸稽积箕肌饥迹激讥鸡姬绩缉吉极棘辑籍集及急疾汲即嫉级挤几脊己蓟技冀季伎祭剂悸济寄寂计记既忌际妓继纪嘉枷夹佳家加荚颊贾甲钾假稼价架驾嫁歼监坚尖笺间煎兼肩艰奸缄茧检柬碱硷拣捡简俭剪减荐槛鉴践贱见键箭件健舰剑饯渐溅涧建僵姜将浆江疆蒋桨奖讲匠酱降蕉椒礁焦胶交郊浇骄娇嚼搅铰矫侥脚狡角饺缴绞剿教酵轿较叫窖揭接皆秸街阶截劫节桔杰捷睫竭洁结解姐戒藉芥界借介疥诫届巾筋斤金今津襟紧锦仅谨进靳晋禁近烬浸尽劲荆兢茎睛晶鲸京惊精粳经井警景颈静境敬镜径痉靖竟竞净炯窘揪究纠玖韭久灸九酒厩救旧臼舅咎就疚鞠拘狙疽居驹菊局咀矩举沮聚拒据巨具距踞锯俱句惧炬剧捐鹃娟倦眷卷绢撅攫抉掘倔爵觉决诀绝均菌钧军君峻俊竣浚郡骏",
+  "K": "喀咖卡咯开揩楷凯慨刊堪勘坎砍看康慷糠扛抗亢炕考拷烤靠坷苛柯棵磕颗科壳咳可渴克刻客课肯啃垦恳坑吭空恐孔控抠口扣寇枯哭窟苦酷库裤夸垮挎跨胯块筷侩快宽款匡筐狂框矿眶旷况亏盔岿窥葵奎魁傀馈愧溃坤昆捆困括扩廓阔",
+  "L": "垃拉喇蜡腊辣啦莱来赖蓝婪栏拦篮阑兰澜谰揽览懒缆烂滥琅榔狼廊郎朗浪捞劳牢老佬姥酪烙涝勒乐雷镭蕾磊累儡垒擂肋类泪棱楞冷厘梨犁黎篱狸离漓理李里鲤礼莉荔吏栗丽厉励砾历利傈例俐痢立粒沥隶力璃哩俩联莲连镰廉怜涟帘敛脸链恋炼练粮凉梁粱良两辆量晾亮谅撩聊僚疗燎寥辽潦了撂镣廖料列裂烈劣猎琳林磷霖临邻鳞淋凛赁吝拎玲菱零龄铃伶羚凌灵陵岭领另令溜琉榴硫馏留刘瘤流柳六龙聋咙笼窿隆垄拢陇楼娄搂篓漏陋芦卢颅庐炉掳卤虏鲁麓碌露路赂鹿潞禄录陆戮驴吕铝侣旅履屡缕虑氯律率滤绿峦挛孪滦卵乱掠略抡轮伦仑沦纶论萝螺罗逻锣箩骡裸落洛骆络",
+  "M": "妈麻玛码蚂马骂嘛吗埋买麦卖迈脉瞒馒蛮满蔓曼慢漫谩芒茫盲氓忙莽猫茅锚毛矛铆卯茂冒帽貌贸么玫枚梅酶霉煤没眉媒镁每美昧寐妹媚门闷们萌蒙檬盟锰猛梦孟眯醚靡糜迷谜弥米秘觅泌蜜密幂棉眠绵冕免勉娩缅面苗描瞄藐秒渺庙妙蔑灭民抿皿敏悯闽明螟鸣铭名命谬摸摹蘑模膜磨摩魔抹末莫墨默沫漠寞陌谋牟某拇牡亩姆母墓暮幕募慕木目睦牧穆",
+  "N": "拿哪呐钠那娜纳氖乃奶耐奈南男难囊挠脑恼闹淖呢馁内嫩能妮霓倪泥尼拟你匿腻逆溺蔫拈年碾撵捻念娘酿鸟尿捏聂孽啮镊镍涅您柠狞凝宁拧泞牛扭钮纽脓浓农弄奴努怒女暖虐疟挪懦糯诺",
+  "O": "哦欧鸥殴藕呕偶沤",
+  "P": "啪趴爬帕怕琶拍排牌徘湃派攀潘盘磐盼畔判叛乓庞旁耪胖抛咆刨炮袍跑泡呸胚培裴赔陪配佩沛喷盆砰抨烹澎彭蓬棚硼篷膨朋鹏捧碰坯砒霹批披劈琵毗啤脾疲皮匹痞僻屁譬篇偏片骗飘漂瓢票撇瞥拼频贫品聘乒坪苹萍平凭瓶评屏坡泼颇婆破魄迫粕剖扑铺仆莆葡菩蒲埔朴圃普浦谱曝瀑",
+  "Q": "期欺栖戚妻七凄漆柒沏其棋奇歧畦崎脐齐旗祈祁骑起岂乞企启契砌器气迄弃汽泣讫掐恰洽牵扦钎铅千迁签仟谦乾黔钱钳前潜遣浅谴堑嵌欠歉枪呛腔羌墙蔷强抢橇锹敲悄桥瞧乔侨巧鞘撬翘峭俏窍切茄且怯窃钦侵亲秦琴勤芹擒禽寝沁青轻氢倾卿清擎晴氰情顷请庆琼穷秋丘邱球求囚酋泅趋区蛆曲躯屈驱渠取娶龋趣去圈颧权醛泉全痊拳犬券劝缺炔瘸却鹊榷确雀裙群",
+  "R": "然燃冉染瓤壤攘嚷让饶扰绕惹热壬仁人忍韧任认刃妊纫扔仍日戎茸蓉荣融熔溶容绒冗揉柔肉茹蠕儒孺如辱乳汝入褥软阮蕊瑞锐闰润若弱",
+  "S": "撒洒萨腮鳃塞赛三叁伞散桑嗓丧搔骚扫嫂瑟色涩森僧莎砂杀刹沙纱傻啥煞筛晒珊苫杉山删煽衫闪陕擅赡膳善汕扇缮墒伤商赏晌上尚裳梢捎稍烧芍勺韶少哨邵绍奢赊蛇舌舍赦摄射慑涉社设砷申呻伸身深娠绅神沈审婶甚肾慎渗声生甥牲升绳省盛剩胜圣师失狮施湿诗尸虱十石拾时什食蚀实识史矢使屎驶始式示士世柿事拭誓逝势是嗜噬适仕侍释饰氏市恃室视试收手首守寿授售受瘦兽蔬枢梳殊抒输叔舒淑疏书赎孰熟薯暑曙署蜀黍鼠属术述树束戍竖墅庶数漱恕刷耍摔衰甩帅栓拴霜双爽谁水睡税吮瞬顺舜说硕朔烁斯撕嘶思私司丝死肆寺嗣四伺似饲巳松耸怂颂送宋讼诵搜艘擞嗽苏酥俗素速粟僳塑溯宿诉肃酸蒜算虽隋随绥髓碎岁穗遂隧祟孙损笋蓑梭唆缩琐索锁所",
+  "T": "塌他它她塔獭挞蹋踏胎苔抬台泰酞太态汰坍摊贪瘫滩坛檀痰潭谭谈坦毯袒碳探叹炭汤塘搪堂棠膛唐糖倘躺淌趟烫掏涛滔绦萄桃逃淘陶讨套特藤腾疼誊梯剔踢锑提题蹄啼体替嚏惕涕剃屉天添填田甜恬舔腆挑条迢眺跳贴铁帖厅听烃汀廷停亭庭挺艇通桐酮瞳同铜彤童桶捅筒统痛偷投头透凸秃突图徒途涂屠土吐兔湍团推颓腿蜕褪退吞屯臀拖托脱鸵陀驮驼椭妥拓唾",
+  "W": "挖哇蛙洼娃瓦袜歪外豌弯湾玩顽丸烷完碗挽晚皖惋宛婉万腕汪王亡枉网往旺望忘妄威巍微危韦违桅围唯惟为潍维苇萎委伟伪尾纬未蔚味畏胃喂魏位渭谓尉慰卫瘟温蚊文闻纹吻稳紊问嗡翁瓮挝蜗涡窝我斡卧握沃巫呜钨乌污诬屋无芜梧吾吴毋武五捂午舞伍侮坞戊雾晤物勿务悟误",
+  "X": "昔熙析西硒矽晰嘻吸锡牺稀息希悉膝夕惜熄烯溪汐犀檄袭席习媳喜铣洗系隙戏细瞎虾匣霞辖暇峡侠狭下厦夏吓掀锨先仙鲜纤咸贤衔舷闲涎弦嫌显险现献县腺馅羡宪陷限线相厢镶香箱襄湘乡翔祥详想响享项巷橡像向象萧硝霄削哮嚣销消宵淆晓小孝校肖啸笑效楔些歇蝎鞋协挟携邪斜胁谐写械卸蟹懈泄泻谢屑薪芯锌欣辛新忻心信衅星腥猩惺兴刑型形邢行醒幸杏性姓兄凶胸匈汹雄熊休修羞朽嗅锈秀袖绣墟戌需虚嘘须徐许蓄酗叙旭序畜恤絮婿绪续轩喧宣悬旋玄选癣眩绚靴薛学穴雪血勋熏循旬询寻驯巡殉汛训讯逊迅",
+  "Y": "压押鸦鸭呀丫芽牙蚜崖衙涯雅哑亚讶焉咽阉烟淹盐严研蜒岩延言颜阎炎沿奄掩眼衍演艳堰燕厌砚雁唁彦焰宴谚验殃央鸯秧杨扬佯疡羊洋阳氧仰痒养样漾邀腰妖瑶摇尧遥窑谣姚咬舀药要耀椰噎耶爷野冶也页掖业叶曳腋夜液一壹医揖铱依伊衣颐夷遗移仪胰疑沂宜姨彝椅蚁倚已乙矣以艺抑易邑屹亿役臆逸肄疫亦裔意毅忆义益溢诣议谊译异翼翌绎茵荫因殷音阴姻吟银淫寅饮尹引隐印英樱婴鹰应缨莹萤营荧蝇迎赢盈影颖硬映哟拥佣臃痈庸雍踊蛹咏泳涌永恿勇用幽优悠忧尤由邮铀犹油游酉有友右佑釉诱又幼迂淤于盂榆虞愚舆余俞逾鱼愉渝渔隅予娱雨与屿禹宇语羽玉域芋郁吁遇喻峪御愈欲狱育誉浴寓裕预豫驭鸳渊冤元垣袁原援辕园员圆猿源缘远苑愿怨院曰约越跃钥岳粤月悦阅耘云郧匀陨允运蕴酝晕韵孕",
+  "Z": "匝砸杂栽哉灾宰载再在咱攒暂赞赃脏葬遭糟凿藻枣早澡蚤躁噪造皂灶燥责择则泽贼怎增憎曾赠扎喳渣札轧铡闸眨栅榨咋乍炸诈摘斋宅窄债寨瞻毡詹粘沾盏斩辗崭展蘸栈占战站湛绽樟章彰漳张掌涨杖丈帐账仗胀瘴障招昭找沼赵照罩兆肇召遮折哲蛰辙者锗蔗这浙珍斟真甄砧臻贞针侦枕疹诊震振镇阵蒸挣睁征狰争怔整拯正政帧症郑证芝枝支吱蜘知肢脂汁之织职直植殖执值侄址指止趾只旨纸志挚掷至致置帜峙制智秩稚质炙痔滞治窒中盅忠钟衷终种肿重仲众舟周州洲诌粥轴肘帚咒皱宙昼骤珠株蛛朱猪诸诛逐竹烛煮拄瞩嘱主著柱助蛀贮铸筑住注祝驻抓爪拽专砖转撰赚篆桩庄装妆撞壮状椎锥追赘坠缀谆准捉拙卓桌琢茁酌啄着灼浊兹咨资姿滋淄孜紫仔籽滓子自渍字鬃棕踪宗综总纵邹走奏揍租足卒族祖诅阻组钻纂嘴醉最罪尊遵昨左佐柞做作坐座",
+};
+
+// v1.23：拼音首字母索引（GB2312 一级字库查表，零外部依赖；未收录字记 ? 通配）
+const PY_MAP = Object.create(null);
+Object.keys(PY_GROUPS).forEach((L) => {
+  for (const ch of PY_GROUPS[L]) PY_MAP[ch] = L;
+});
+const PY_IDX = { KEY: 'ms_py_index', MAX: 5000, map: loadLS('ms_py_index', {}) };
+let PY_SAVE_T = 0;
+function pyInitials(name) {
+  let out = '';
+  for (const ch of String(name || '')) {
+    const L = PY_MAP[ch];
+    out += L || (/[A-Za-z0-9]/.test(ch) ? ch.toUpperCase() : '?');
+  }
+  return out;
+}
+function pyRemember(name) {
+  const n = String(name || '').trim();
+  if (!n || PY_IDX.map[n]) return;
+  PY_IDX.map[n] = pyInitials(n);
+  const keys = Object.keys(PY_IDX.map);
+  if (keys.length > PY_IDX.MAX) {
+    keys.slice(0, keys.length - Math.floor(PY_IDX.MAX / 2)).forEach((k) => delete PY_IDX.map[k]);
+  }
+  if (!PY_SAVE_T) {
+    PY_SAVE_T = setTimeout(() => { PY_SAVE_T = 0; saveLS(PY_IDX.KEY, PY_IDX.map); }, 900);
+  }
+}
+function pyHas(name, kw) {
+  const py = pyInitials(name);
+  const k = String(kw || '').toUpperCase();
+  if (!k || !py) return false;
+  if (py.indexOf(k) >= 0) return true;
+  if (py.indexOf('?') >= 0) {
+    try { return new RegExp(py.replace(/\?/g, '[A-Z]')).test(k); } catch (e) { return false; }
+  }
+  return false;
+}
+function pyCandidates(kw, limit) {
+  const k = String(kw || '').toUpperCase().trim();
+  const n = limit || 7;
+  if (!/^[A-Z]{2,12}$/.test(k)) return [];
+  const out = [];
+  Object.keys(PY_IDX.map).forEach((name) => {
+    const py = PY_IDX.map[name];
+    if (!py || !pyHas(name, k)) return;
+    const pos = py.indexOf(k);
+    out.push({ name, score: (pos < 0 ? 100 : pos) * 10 + Math.abs(py.length - k.length) });
+  });
+  out.sort((a, b) => a.score - b.score || a.name.length - b.name.length);
+  return out.slice(0, n).map((x) => x.name);
+}
+
 
 // ---- v1.17：失败源降级休息（借鉴影视仓 SourceBench，JS 独立实现，不复制其代码）----
 // 机制：某站连续 N 轮「别人有结果、它没有」→ 休息一段时间不参与搜索；
@@ -314,6 +394,8 @@ function setView(v) {
     try { if (liveState._cleanup) { liveState._cleanup(); liveState._cleanup = null; } } catch (e) {}
   }
   state.view = v;
+  // v1.23：离开首页即停后台追剧检查；回到首页按 6h 周期恢复
+  followOnViewChange();
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
   if (state.shellMode && v !== 'home') {
     $('#content').innerHTML = '<div class="empty">尚未导入影视接口。<br>请点击左下角「导入订阅」后即可使用' +
@@ -323,6 +405,7 @@ function setView(v) {
   if (v === 'home') renderHome();
   else if (v === 'search') renderSearch();
   else if (v === 'live') renderLive();
+  else if (v === 'follow') renderFollow();
   else if (v === 'favorite') renderStore('favorite');
   else if (v === 'history') renderStore('history');
 }
@@ -879,12 +962,94 @@ async function fetchChildrenCapped(site, ids, enough, timeoutMs) {
   });
 }
 
+// v1.23：聚合分类不能翻页 → 全量加载所有子分类，不截断、不提前结束。
+// 每完成一个子分类就回调 onBatch(batch)，由调用方渐进追加到页面，用户可边加载边滚轮下滑查看。
+async function fetchChildrenAll(site, ids, timeoutMs, onBatch) {
+  const total = ids.length;
+  const out = [];
+  const seen = new Set();
+  const one = timeoutMs || 9000;
+  let cursor = 0, done = 0, finished = false;
+  const limit = Math.min(150000, Math.ceil(total / 4) * (one + 500) + 4000);
+  return new Promise((resolve) => {
+    if (!total) return resolve({ list: out, done: 0, total: 0, timedOut: false });
+    const timer = setTimeout(() => {
+      finished = true;
+      resolve({ list: out, done, total, timedOut: true });
+    }, limit);
+    const worker = async () => {
+      while (!finished && cursor < total) {
+        const id = ids[cursor++];
+        try {
+          const d = await cmsGet(join(apiBase(site), { ac: 'videolist', t: id, pg: 1 }), one);
+          const arr = Array.isArray(d.list) ? d.list : [];
+          const batch = [];
+          for (const v of arr) {
+            const k = (v.vod_id != null ? v.vod_id : '') + '|' + (v.vod_name || '');
+            if (seen.has(k)) continue;
+            seen.add(k); out.push(v); batch.push(v);
+          }
+          if (batch.length && onBatch) onBatch(batch);
+        } catch (e) {}
+        done++;
+        if (done >= total) {
+          finished = true; clearTimeout(timer);
+          resolve({ list: out, done, total, timedOut: false });
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    };
+    for (let i = 0; i < Math.min(4, total); i++) worker();
+  });
+}
+
+// v1.23：把全量聚合结果渐进追加到分类页，只绑定新增节点（不重建已有海报，避免闪烁/重复加载图片）
+async function renderAggregatedAll(site, tids, listBox, pager, label) {
+  const merged = [];
+  const seen = new Set();
+  const paint = (batch) => {
+    const fresh = [];
+    for (const v of batch) {
+      const k = (v.vod_id != null ? v.vod_id : '') + '|' + (v.vod_name || '');
+      if (seen.has(k)) continue;
+      seen.add(k); merged.push(v); fresh.push(v);
+    }
+    if (!fresh.length) return;
+    if (listBox) {
+      const empty = $$('.empty', listBox)[0];
+      if (empty) listBox.innerHTML = '';
+      const before = listBox.children.length;
+      listBox.insertAdjacentHTML('beforeend', fresh.map(posterHTML).join(''));
+      const added = Array.from(listBox.children).slice(before);
+      bindPosters({ querySelectorAll: (sel) => {
+        const out = [];
+        added.forEach((el) => {
+          if (el.matches && el.matches(sel)) out.push(el);
+          Array.prototype.push.apply(out, el.querySelectorAll(sel));
+        });
+        return out;
+      } }, site);
+    }
+    if (pager) pager.innerHTML = '<div class="muted">' + esc(label) + ' · 已加载 ' + merged.length + ' 部，滚轮下滑查看…</div>';
+  };
+  const res = await fetchChildrenAll(site, tids || [], 9000, paint);
+  if (!merged.length) {
+    if (listBox) listBox.innerHTML = '<div class="empty">该分类暂无数据<br><span class="muted">已尝试全部 ' + (tids || []).length + ' 个子分类</span></div>';
+    if (pager) pager.innerHTML = '';
+  } else if (pager) {
+    pager.innerHTML = '<div class="muted">' + esc(label) + ' · 已全量加载 ' + merged.length + ' 部（' +
+      res.done + '/' + res.total + ' 个子分类' + (res.timedOut ? '，部分超时' : '') + '）· 滚轮下滑查看</div>';
+  }
+  return merged;
+}
+
 // 取分类资源：父类(type_pid=0且有子类)本身常无数据，聚合其子类；否则直接取该 type_id
 // v1.20：父类无数据时不再只找「pid 直系子类」，改用 resolveCatTids 的四路通用候选
 // （实测多个站分类是扁平的，pid 全空 → 原逻辑必然拿不到资源）。
 // v1.22：返回分页信息，而不是只丢回一个数组。此前 loadCategoryPage 拿不到 pagecount/total，
 // 具体分类页（点「更多」进入、带 tid）干脆不渲染翻页按钮 → 用户看到「有的分类不能翻页」。
-async function fetchCategoryPage(site, tid, pg) {
+async function fetchCategoryPage(site, tid, pg, full) {
   pg = pg || 1;
   const d = await cmsGet(join(apiBase(site), { ac: 'videolist', t: tid, pg }), 9000);
   let list = d.list || [];
@@ -900,10 +1065,14 @@ async function fetchCategoryPage(site, tid, pg) {
   const catName = (state.catList[site.key] || []).find((c) => String(c.id) === String(tid));
   const children = resolveCatTids(site, catName ? catName.name : '', tid)
     .filter((x) => String(x) !== String(tid));
+  // v1.23：分类页全量模式下不截断，把全部子类交给 renderAggregatedAll 渐进加载
+  if (children.length && full) {
+    return { list: [], pagecount: 1, total: 0, aggregated: true, tids: children };
+  }
   if (children.length) {
     list = await fetchChildrenCapped(site, children.slice(0, 24), 40, 9000);
   }
-  return { list, pagecount: 1, total: list.length, aggregated: true };
+  return { list, pagecount: 1, total: list.length, aggregated: true, tids: children };
 }
 // 兼容旧调用者（fetchCategoryByName 只要数组）
 async function fetchCategoryList(site, tid, pg) {
@@ -978,6 +1147,8 @@ async function loadRecent(site) {
 }
 
 function posterHTML(v) {
+  // v1.23：所有海报渲染都顺手把片名喂进拼音首字母索引（本地持久化，重启仍可用）
+  pyRemember(v.vod_name);
   const pic = v.vod_pic && /^https?:/i.test(v.vod_pic)
     ? '<div class="thumb" data-img="1" style="background-image:url(' + esc(v.vod_pic) + ')">' +
       '<div class="remarks">' + esc(v.vod_remarks || '') + '</div>' +
@@ -985,7 +1156,8 @@ function posterHTML(v) {
     : '<div class="thumb"><span class="ph">▶</span><div class="remarks">' + esc(v.vod_remarks || '') + '</div></div>';
   // v1.13.3：多站搜索结果带来源站 key，海报点击时用对应站打开详情
   const siteAttr = v.__siteKey ? ' data-sitekey="' + esc(v.__siteKey) + '"' : '';
-  return '<div class="poster"' + siteAttr + ' data-id="' + esc(v.vod_id) + '" data-name="' + esc(v.vod_name) + '">' + pic +
+  return '<div class="poster" data-py="' + esc(pyInitials(v.vod_name)) + '"' + siteAttr +
+    ' data-id="' + esc(v.vod_id) + '" data-name="' + esc(v.vod_name) + '">' + pic +
     '<div class="pname">' + esc(v.vod_name) + '</div></div>';
 }
 
@@ -1100,20 +1272,26 @@ async function openCategory(name, tidHint) {
     return;
   }
   if (isParent) {
-    let list = await fetchCategoryByName(s, name, tid, 120);
-    let altSites = [];
+    // v1.23：父类聚合不支持翻页 → 全量加载全部子类并渐进渲染，滚轮下滑查看
+    const tids = resolveCatTids(s, name, tid);
+    let list = [];
+    if (tids.length) {
+      if ($('#catPager')) $('#catPager').innerHTML = '<div class="muted">正在全量加载 ' + tids.length + ' 个子分类…</div>';
+      list = await renderAggregatedAll(s, tids, $('#catList'), $('#catPager'), name + '（全量）');
+    }
     if (!list.length) {
       // 当前站没有 → 合并其它站的结果（采集站波动是常态）
       const alt = await fetchCategoryFromOtherSites(s, name, 120);
-      if (alt.list && alt.list.length) { list = alt.list; altSites = alt.sites || []; }
-    }
-    $('#catList').innerHTML = list.length
-      ? list.map(posterHTML).join('')
-      : '<div class="empty">该分类暂无数据<br><span class="muted" style="font-size:12px">当前站与其它站都没取到，可试试顶部搜索框找片，或换个站点</span></div>';
-    bindPosters($('#catList'), s);
-    $('#catPager').innerHTML = '';
-    if (altSites.length) {
-      toast('「' + name + '」在当前站无资源，已合并「' + altSites.map((x) => x.name).join('、') + '」的结果');
+      if (alt.list && alt.list.length) {
+        list = alt.list;
+        $('#catList').innerHTML = list.map(posterHTML).join('');
+        bindPosters($('#catList'), s);
+        if ($('#catPager')) $('#catPager').innerHTML = '<div class="muted">已合并其它站 ' + list.length + ' 部 · 滚轮下滑查看</div>';
+        toast('「' + name + '」在当前站无资源，已合并「' + (alt.sites || []).map((x) => x.name).join('、') + '」的结果');
+      } else {
+        $('#catList').innerHTML = '<div class="empty">该分类暂无数据<br><span class="muted" style="font-size:12px">当前站与其它站都没取到，可试试顶部搜索框找片，或换个站点</span></div>';
+        if ($('#catPager')) $('#catPager').innerHTML = '';
+      }
     }
     return;
   }
@@ -1149,18 +1327,19 @@ async function loadCategoryPage(site, tid, name, pg) {
         aggregated: false,
       };
     } else {
-      page = await fetchCategoryPage(site, tid, pg);
+      page = await fetchCategoryPage(site, tid, pg, true);
+    }
+    // 翻页后回到内容区顶部，避免停在上一页的中段
+    try { const c = $('#content'); if (c) c.scrollTop = 0; } catch (e) {}
+    if (page.aggregated) {
+      // v1.23：聚合结果不支持翻页 → 全量抓取所有子类，渐进渲染供滚轮下滑查看
+      if (pager) pager.innerHTML = '<div class="muted">正在全量加载 ' + (page.tids || []).length + ' 个子分类，稍后可滚轮下滑查看…</div>';
+      await renderAggregatedAll(site, page.tids || [], listBox, pager, '分类ID ' + tid + '（父类全量）');
+      return;
     }
     const list = page.list || [];
     listBox.innerHTML = list.length ? list.map(posterHTML).join('') : '<div class="empty">该分类暂无数据</div>';
     bindPosters(listBox, site);
-    // 翻页后回到内容区顶部，避免停在上一页的中段
-    try { const c = $('#content'); if (c) c.scrollTop = 0; } catch (e) {}
-    if (page.aggregated) {
-      // 子类聚合结果是一次性抓回来的，不是分页数据；给翻页按钮只会拿到重复内容
-      if (pager) pager.innerHTML = '<div class="muted">父类聚合结果 · 本页 ' + list.length + ' 部（该结果不支持翻页）</div>';
-      return;
-    }
     const children = tid == null ? [] : (state.catList[site.key] || []).filter((c) => String(c.pid) === String(tid));
     const note = tid == null ? '' : '分类ID ' + tid + (children.length ? '（父类，已聚合 ' + children.length + ' 个子类）' : '');
     renderCatPager(pager, pg, page.pagecount, page.total, note, (n) => loadCategoryPage(site, tid, name, n));
@@ -1172,10 +1351,11 @@ async function loadCategoryPage(site, tid, name, pg) {
 const detailCache = new Map();   // siteKey|vodId -> {v, at}
 const DETAIL_TTL = 10 * 60 * 1000;
 
-async function fetchDetail(site, id) {
+async function fetchDetail(site, id, timeout, fresh) {
   const key = site.key + '|' + id;
   const hit = detailCache.get(key);
-  if (hit && Date.now() - hit.at < DETAIL_TTL) return hit.v;
+  // v1.23：追剧检查传 fresh=true 绕过 10min 内存缓存，避免读到旧集数
+  if (!fresh && hit && Date.now() - hit.at < DETAIL_TTL) return hit.v;
   // v1.13.4：苹果CMS 详情参数是 ids，不是 id。
   // 实测用 id= 时站点会直接忽略该参数、返回首页最新 20~30 条 → 取 list[0] 拿到的是
   // 完全不相干的第一条（实测「极品仙侠学院」点进去显示「代考风暴」）。
@@ -1191,13 +1371,13 @@ async function fetchDetail(site, id) {
     detailDiskPut(site, id, v);   // v1.17：落盘，供历史秒起播
   };
   try {
-    const d = await cmsGet(join(apiBase(site), { ac: 'videolist', ids: id }), 8000);
+    const d = await cmsGet(join(apiBase(site), { ac: 'videolist', ids: id }), timeout || 8000);
     const v = pick(d, id);
     if (v) { remember(v); return v; }
   } catch (e) {}
   // 回退：个别站只认 id
   try {
-    const d = await cmsGet(join(apiBase(site), { ac: 'videolist', id }), 8000);
+    const d = await cmsGet(join(apiBase(site), { ac: 'videolist', id }), timeout || 8000);
     const v = pick(d, id);
     // 只有精确匹配 id 才算成功，否则说明站点忽略了参数，返回的是首页数据
     if (v && String(v.vod_id) === String(id)) { remember(v); return v; }
@@ -1273,9 +1453,16 @@ function renderDetail(site, v, fallbackName, id) {
     '　主演：' + esc((v.vod_actor || '').slice(0, 80) || '-') + '<br>来源站：<b>' + esc(site.name) + '</b>　备注：' + esc(v.vod_remarks || '-') + '</div>' +
     '<div class="desc">' + esc((v.vod_content || '').replace(/<[^>]+>/g, '').slice(0, 300) || '暂无简介') + '</div>' +
     '<button class="playbtn" id="btnPlayFirst">▶ 立即播放</button>' +
+    '<button class="ghost-btn follow-toggle" id="btnFollow">' + (followHas({ id, siteKey: site.key }) ? '★ 已追剧' : '＋ 追剧') + '</button>' +
     '<div id="srcTabs" class="src-tabs"></div><div id="epGrid" class="ep-grid"></div>' +
     '</div></div>';
   $('.crumb').onclick = () => { if (state.view === 'search') renderSearch(); else renderHome(); };
+  const fb = $('#btnFollow');
+  if (fb) fb.onclick = () => {
+    const on = followToggle(v, site);
+    fb.textContent = on ? '★ 已追剧' : '＋ 追剧';
+    if (state.view === 'follow') renderFollow();
+  };
   const srcTabs = $('#srcTabs'), epGrid = $('#epGrid');
   let cur = 0;
   function renderEps() {
@@ -2266,9 +2453,22 @@ function renderSearch() {
 // 每条结果记住来源站（__siteKey），海报点击时用对应站点打开详情。
 async function doSearch(kw) {
   if (!kw) return;
+  kw = String(kw).trim();
+  // v1.23：输入 2~12 个纯字母时按拼音首字母搜索。
+  // 采集站接口只认中文关键词，先从本地拼音索引反查最多 7 个候选片名，
+  // 再按候选词查站，并用拼音匹配过滤结果，避免返回一堆不相关片名。
+  const pyMode = /^[A-Za-z]{2,12}$/.test(kw);
+  const cands = pyMode ? pyCandidates(kw, 7) : [];
+  const words = pyMode ? (cands.length ? cands.concat([kw]) : [kw]) : [kw];
+  const myToken = ++doSearch._token;
   setView('search');
   const c = $('#content');
-  c.innerHTML = '<div class="crumb">‹ 返回</div><div class="section-title">搜索「' + esc(kw) + '」<small><span class="spinner"></span>正在搜索所有采集站…</small></div><div id="searchList" class="poster-grid"></div>';
+  const pyHint = pyMode
+    ? (cands.length ? '拼音候选：' + esc(cands.join('、')) : '拼音索引尚无候选，将直接按字母查询；可先浏览首页建立索引')
+    : '';
+  c.innerHTML = '<div class="crumb">‹ 返回</div><div class="section-title">搜索「' + esc(kw) + '」<small><span class="spinner"></span>正在搜索所有采集站…</small></div>' +
+    (pyHint ? '<div class="muted py-hint">' + pyHint + '</div>' : '') +
+    '<div id="searchList" class="poster-grid"></div>';
   $('.crumb').onclick = renderSearch;
 
   // 参与搜索的站点：当前站优先 + 其余 CMS 站，按 api 去重（虎牙采集/虎牙HLS 同 api 只搜一次）
@@ -2294,11 +2494,10 @@ async function doSearch(kw) {
   // 实测：5 站并发搜索，2 站挂起 12s 超时，但其余 3 站 46ms~2.7s 就返回了；
   // 旧版 Promise.all 要等满 12.6s 才显示结果，用户一直盯着转圈。
   // 改为「谁先回先用、边搜边显示」：首站返回通常 <1s 就能看到海报。
-  const myToken = ++doSearch._token;
   const done = new Set();
+  const okSiteKeys = new Set();
   const seenVod = {};
   const merged = [];
-  let okSites = 0;
   const failedSites = new Set();
 
   const render = (final) => {
@@ -2310,46 +2509,72 @@ async function doSearch(kw) {
       if (!final) {
         box.innerHTML = '<div class="empty"><span class="spinner"></span>正在搜索 ' + sites.length + ' 个站点…</div>';
       } else {
-        box.innerHTML = '<div class="empty">已搜索 ' + done.size + ' 个站点，未找到「' + esc(kw) + '」相关资源<br><span class="muted">换个关键词试试，或稍后再搜</span></div>';
+        box.innerHTML = '<div class="empty">已搜索 ' + done.size + ' 个站点，未找到「' + esc(kw) + '」相关资源<br><span class="muted">' +
+          (pyMode && !cands.length ? '拼音索引尚未建立，请先浏览首页或输入中文关键词' : '换个关键词试试，或稍后再搜') + '</span></div>';
       }
       $('.section-title small').textContent = done.size + '/' + sites.length + ' 站 · 0 条';
       return;
     }
     box.innerHTML = merged.map(posterHTML).join('');
     bindPosters(box, state.site);   // 每条海报按 __siteKey 用各自来源站打开详情
-    $('.section-title small').textContent = okSites + '/' + sites.length + ' 站有结果 · ' + merged.length + ' 条' +
+    $('.section-title small').textContent = okSiteKeys.size + '/' + sites.length + ' 站有结果 · ' + merged.length + ' 条' +
       (skipped ? ' · 跳过 ' + skipped + ' 个暂不可用源' : '') + (final ? '' : ' · 搜索中…');
   };
 
+  // 拼音模式下只接纳与首字母/候选片名相关的结果
+  const accept = (v) => {
+    if (!pyMode || !cands.length) return true;
+    const n = String(v.vod_name || '');
+    return pyHas(n, kw) || cands.some((c) => n.indexOf(c) >= 0);
+  };
+
   // 单站完成：合并去重后立刻渲染。当前站（sites[0]）的结果优先，用「到达顺序」即可近似。
-  const onSite = (site, list, ok) => {
+  const onSite = (site, list, ok, word) => {
     if (myToken !== doSearch._token) return;
     done.add(site.key);
-    if (ok && list.length) { okSites++; benchAnswered(site.key, 'search'); }
-    else failedSites.add(site);
-    list.forEach((v) => {
+    if (ok && list.length) { okSiteKeys.add(site.key); benchAnswered(site.key, 'search'); }
+    else if (!pyMode) failedSites.add(site);
+    list.filter(accept).forEach((v) => {
       const k = String(v.vod_id) + '|' + String(v.vod_name || '');
       if (seenVod[k]) return;
       seenVod[k] = 1;
       v.__siteKey = site.key;
+      v.__pyWord = word;
       merged.push(v);
     });
     render(false);
   };
 
-  sites.forEach((s) => {
-    cmsGet(join(apiBase(s), { ac: 'videolist', wd: kw, pg: 1 }), 8000)
-      .then((d) => onSite(s, Array.isArray(d.list) ? d.list : [], true))
-      .catch(() => onSite(s, [], false));
-  });
-
-  // 12s 总兜底：到点后把「搜索中」文案收尾；已拿到的数据保留，不再空白页
-  setTimeout(() => {
-    if (myToken !== doSearch._token) return;
+  // 拼音模式按「候选词 × 站点」建任务，并发上限 4，避免一次打爆采集站触发限频
+  const tasks = [];
+  sites.forEach((s) => words.forEach((w) => tasks.push({ site: s, word: w })));
+  const conc = pyMode ? Math.min(4, tasks.length) : tasks.length;
+  let running = 0, nextIdx = 0, finished = 0, settled = false;
+  const finish = () => {
+    if (settled || myToken !== doSearch._token) return;
+    settled = true;
     // v1.17：本轮有站成功，才把「返回空/失败」的站记一轮失败；全网都失败时不记（避免误伤）
-    if (okSites > 0) failedSites.forEach((s) => benchFailed(s.key, 'search'));
+    if (!pyMode && okSiteKeys.size > 0) failedSites.forEach((s) => benchFailed(s.key, 'search'));
     render(true);
-  }, 12000);
+  };
+  const pump = () => {
+    if (myToken !== doSearch._token) return;
+    while (running < conc && nextIdx < tasks.length) {
+      const t = tasks[nextIdx++];
+      running++;
+      cmsGet(join(apiBase(t.site), { ac: 'videolist', wd: t.word, pg: 1 }), 8000)
+        .then((d) => onSite(t.site, Array.isArray(d.list) ? d.list : [], true, t.word))
+        .catch(() => onSite(t.site, [], false, t.word))
+        .then(() => {
+          running--; finished++;
+          if (finished >= tasks.length) finish(); else pump();
+        });
+    }
+  };
+  pump();
+
+  // 总兜底：到点后把「搜索中」文案收尾；已拿到的数据保留，不再空白页
+  setTimeout(finish, pyMode ? 20000 : 12000);
 }
 doSearch._token = 0;
 
@@ -3186,6 +3411,203 @@ function updateHistoryProgress(title, pos, epName) {
   saveLS('ms_history', state.history);
 }
 
+// ---------- v1.23：追剧更新提醒 ----------
+// 借鉴影视仓：启动 45s 后首轮、6h 一轮、1 部并发、35s 超时、离开首页即停。
+// 桌面壳常驻首页时后台检查；单次请求串行，避免连打采集站触发限流。
+const FOLLOW = {
+  KEY: 'ms_follow',
+  DELAY_MS: 45 * 1000,
+  INTERVAL_MS: 6 * 3600 * 1000,
+  TIMEOUT_MS: 35 * 1000,
+  GAP_MS: 1500,
+  MAX: 80,
+};
+let followTimer = 0;
+let followRunning = false;
+let followQueue = [];
+let followLastRound = 0;
+let followManualResolve = null;
+
+function followKey(item) {
+  return String((item && item.siteKey) || '') + '|' + String((item && item.id) || '');
+}
+function followSave(list) {
+  if (list) state.follow = list;
+  saveLS(FOLLOW.KEY, state.follow || []);
+  followBadge();
+}
+function followBadge() {
+  const b = $('#followBadge');
+  if (!b) return;
+  const n = (state.follow || []).filter((x) => x.hasUpdate).length;
+  b.textContent = String(n);
+  b.classList.toggle('hidden', !n);
+}
+function followEpInfo(v) {
+  let best = { count: 0, last: '' };
+  const blocks = String((v && v.vod_play_url) || '').split('$$$');
+  for (const blk of blocks) {
+    const eps = blk.split('#').map((s) => s.split('$')[0].trim()).filter(Boolean);
+    if (eps.length > best.count) best = { count: eps.length, last: eps[eps.length - 1] };
+  }
+  return best;
+}
+function followHas(item) {
+  return (state.follow || []).some((x) => followKey(x) === followKey(item));
+}
+function followToggle(v, site) {
+  const item = {
+    id: String((v && (v.vod_id != null ? v.vod_id : v.id)) || ''),
+    name: String((v && v.vod_name) || ''),
+    siteKey: site.key,
+    site: site.name,
+    pic: (v && v.vod_pic) || '',
+  };
+  if (!item.id) return false;
+  const arr = state.follow || [];
+  const idx = arr.findIndex((x) => followKey(x) === followKey(item));
+  if (idx >= 0) {
+    arr.splice(idx, 1);
+    followSave();
+    toast('已取消追剧');
+    return false;
+  }
+  const ep = followEpInfo(v);
+  item.epCount = ep.count;
+  item.epLast = ep.last;
+  item.checkedAt = Date.now();
+  item.updatedAt = 0;
+  item.hasUpdate = false;
+  arr.unshift(item);
+  state.follow = arr.slice(0, FOLLOW.MAX);
+  followSave();
+  toast('已加入追剧，有更新会提醒你');
+  return true;
+}
+function followMarkRead(id) {
+  const it = (state.follow || []).find((x) => String(x.id) === String(id));
+  if (it && it.hasUpdate) { it.hasUpdate = false; followSave(); }
+}
+function followMarkAllRead() {
+  let changed = false;
+  (state.follow || []).forEach((x) => { if (x.hasUpdate) { x.hasUpdate = false; changed = true; } });
+  if (changed) followSave();
+  if (state.view === 'follow') renderFollow();
+}
+function followNotify(title, body) {
+  toast(title + '：' + body);
+  if (MS.notify) Promise.resolve(MS.notify({ title, body })).catch(() => {});
+}
+function followActive() {
+  return state.view === 'home' && state.settings.followNotify !== false && !state.shellMode;
+}
+function followSchedule(delay) {
+  clearTimeout(followTimer); followTimer = 0;
+  if (!followActive() || !(state.follow || []).length) return;
+  const wait = delay != null ? delay : Math.max(0, FOLLOW.INTERVAL_MS - (Date.now() - followLastRound));
+  followTimer = setTimeout(() => {
+    followTimer = 0;
+    if (!followActive() || !(state.follow || []).length) return;
+    followQueue = state.follow.slice();
+    followStep(false);
+  }, wait);
+}
+function followOnViewChange() {
+  if (followActive()) {
+    if (!followTimer && !followRunning) followSchedule();
+  } else {
+    // 离开首页即停；正在进行的单次检查自然结束，不再排下一部
+    clearTimeout(followTimer); followTimer = 0;
+  }
+}
+async function followStep(manual) {
+  if (followRunning) return;
+  if (!manual && !followActive()) { followTimer = 0; return; }
+  if (!followQueue.length) {
+    if (!manual) followLastRound = Date.now();
+    if (followManualResolve) { const r = followManualResolve; followManualResolve = null; r(followQueue._checked || 0); }
+    return;
+  }
+  followRunning = true;
+  const item = followQueue.shift();
+  try {
+    const site = (state.sites || []).find((s) => s.key === item.siteKey);
+    if (site) {
+      const v = await fetchDetail(site, item.id, FOLLOW.TIMEOUT_MS, true);
+      if (v) {
+        const ep = followEpInfo(v);
+        const old = Number(item.epCount || 0);
+        if (ep.count > old) {
+          const delta = ep.count - old;
+          item.epCount = ep.count;
+          item.epLast = ep.last;
+          item.hasUpdate = true;
+          item.updatedAt = Date.now();
+          followSave();
+          followNotify('追剧有更新', item.name + ' 更新 ' + delta + ' 集（' + (ep.last || '共 ' + ep.count + ' 集') + '）');
+        } else {
+          item.epCount = Math.max(old, ep.count);
+          item.epLast = ep.last || item.epLast;
+        }
+        item.checkedAt = Date.now();
+        followSave();
+      }
+    }
+  } catch (e) {} finally { followRunning = false; }
+  followQueue._checked = (followQueue._checked || 0) + 1;
+  if (followQueue.length) {
+    if (!manual && !followActive()) { followTimer = 0; followLastRound = Date.now(); return; }
+    followTimer = setTimeout(() => { followTimer = 0; followStep(manual); }, FOLLOW.GAP_MS);
+  } else {
+    followTimer = 0;
+    if (!manual) followLastRound = Date.now();
+    if (followManualResolve) { const r = followManualResolve; followManualResolve = null; r(followQueue._checked || 0); }
+  }
+}
+function followCheckNow() {
+  if (followRunning) return Promise.resolve(0);
+  followQueue = (state.follow || []).slice();
+  followQueue._checked = 0;
+  return new Promise((resolve) => { followManualResolve = resolve; followStep(true); });
+}
+function renderFollow() {
+  const arr = state.follow || [];
+  const c = $('#content');
+  if (!c) return;
+  const updated = arr.filter((x) => x.hasUpdate).length;
+  c.innerHTML = '<div class="section-title">我的追剧 <small>' + arr.length + ' 部' + (updated ? ' · ' + updated + ' 部有更新' : '') + '</small></div>' +
+    (updated ? '<div class="follow-bar">有 ' + updated + ' 部追剧更新了 <button id="btnFollowRead" class="ghost-btn">全部标为已读</button></div>' : '') +
+    (arr.length ? '<div class="row-list">' + arr.map((x, i) => {
+      const ep = x.epLast ? ' · 更新至 ' + esc(x.epLast) : (x.epCount ? ' · 共 ' + x.epCount + ' 集' : '');
+      const t = x.checkedAt ? ' · ' + new Date(x.checkedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) + ' 检查' : '';
+      return '<div class="row-item" data-i="' + i + '">' +
+        '<div class="rthumb"' + (x.pic && /^https?:/i.test(x.pic) ? ' style="background-image:url(' + esc(x.pic) + ')"' : '') + '></div>' +
+        '<div class="rinfo"><b>' + esc(x.name) + (x.hasUpdate ? '<span class="follow-new">有更新</span>' : '') + '</b>' +
+        '<span>' + esc(x.site || '') + esc(ep) + esc(t) + '</span></div>' +
+        '<button class="del" data-del="' + i + '">✕</button></div>';
+    }).join('') + '</div>'
+      : '<div class="empty">还没有追剧，在影片详情页点「＋ 追剧」加入，有新集数时会提醒你</div>');
+  const read = $('#btnFollowRead');
+  if (read) read.onclick = followMarkAllRead;
+  $$('.row-item', c).forEach((row) => {
+    const item = arr[+row.dataset.i];
+    if (!item) return;
+    row.onclick = () => {
+      const site = state.sites.find((s) => s.key === item.siteKey || s.name === item.site);
+      if (!site) { toast('原站点已不在当前订阅中'); return; }
+      state.site = site; renderSites();
+      if (item.hasUpdate) followMarkRead(item.id);
+      openDetail(site, item.id, item.name);
+    };
+  });
+  $$('.del', c).forEach((b) => b.onclick = (ev) => {
+    ev.stopPropagation();
+    const item = arr[+b.dataset.del];
+    if (item) followToggle({ vod_id: item.id, vod_name: item.name }, { key: item.siteKey, name: item.site });
+    renderFollow();
+  });
+}
+
 // ---------- events ----------
 $$('.tab').forEach((b) => b.onclick = () => setView(b.dataset.view));
 $('#quickSearch').addEventListener('keydown', (e) => {
@@ -3220,6 +3642,10 @@ function openSettings() {
   // v1.19：片尾自适应默认开；老配置没有这个字段时也当作开
   const swAuto = $('#swOutroAuto');
   if (swAuto) swAuto.checked = s.skipOutroAuto !== false;
+  // v1.23：追剧后台提醒开关（默认开）
+  const swFollow = $('#swFollowNotify');
+  if (swFollow) swFollow.checked = s.followNotify !== false;
+  const fm = $('#followCheckMsg'); if (fm) fm.textContent = '';
   $('#settingsMsg').textContent = '';
   $('#settingsDialog').classList.remove('hidden');
   MS.storeInfo().then((i) => { if (i && i.dir) $('#setPath').textContent = i.dir; }).catch(() => {});
@@ -3262,11 +3688,20 @@ $('#btnSettingsOk').onclick = async () => {
     skipOutro: Math.min(600, Math.max(0, parseInt($('#inSkipOutro').value, 10) || 0)),
     // v1.19：短剧自动缩短片尾跳过时长，关掉则严格用上面的固定秒数
     skipOutroAuto: !$('#swOutroAuto') || !!$('#swOutroAuto').checked,
+    // v1.23：追剧后台更新提醒（默认开）
+    followNotify: !$('#swFollowNotify') || !!$('#swFollowNotify').checked,
   };
   applyTheme(patch.theme);
   await saveSettings(patch);
+  followOnViewChange();
   $('#settingsDialog').classList.add('hidden');
   toast('设置已保存');
+};
+$('#btnFollowCheck').onclick = async () => {
+  const msg = $('#followCheckMsg');
+  if (msg) msg.textContent = '检查中…';
+  const n = await followCheckNow();
+  if (msg) msg.textContent = '已检查 ' + n + ' 部' + (n ? '，有更新的会在追剧页标红' : '，暂无追剧');
 };
 
 // ---- 导出 / 导入备份 ----
@@ -3307,10 +3742,12 @@ $('#btnResetYes').onclick = async () => {
   try {
     await MS.resetUserData();
     // 清空本地缓存并回到空壳状态
-    ['ms_favorites', 'ms_history', 'ms_last_site', 'ms_danmaku_sources', 'ms_live_collapsed'].forEach((k) => {
+    ['ms_favorites', 'ms_history', 'ms_last_site', 'ms_danmaku_sources', 'ms_live_collapsed', 'ms_follow'].forEach((k) => {
       try { localStorage.removeItem(k); } catch (e) {}
     });
-    state.favorites = []; state.history = []; state.site = null;
+    clearTimeout(followTimer); followTimer = 0; followQueue = [];
+    state.favorites = []; state.history = []; state.follow = []; state.site = null;
+    followBadge();
     state.typeMap = {}; state.catList = {}; state.catCache = {}; state._catTid = {}; homeCache = {};
     liveCache = null; liveState.channels = []; liveState.cats = []; liveState.current = null;
     state.settings = await MS.getSettings();
@@ -3651,6 +4088,9 @@ function bootMs(tag) {
   }
   bootMs('loadConfig done' + (state.shellMode ? ' (shell mode)' : ''));
 
+  // v1.23：启动 45s 后进入追剧更新检查（仅首页常驻时运行，6h 一轮）
+  followSchedule(FOLLOW.DELAY_MS);
+
   if (state.shellMode) {
     state.bootReady = true;
     return;   // 空壳不做任何网络请求
@@ -3786,4 +4226,27 @@ window.__msSelfTest = {
   applySkipCfg: applySkipCfg,
   resetSkipCfg: resetSkipCfg,
   updateSkipCfgButton: updateSkipCfgButton,
+  // v1.23：拼音首字母搜索 + 追剧更新提醒
+  PY_GROUPS: PY_GROUPS,
+  PY_IDX: PY_IDX,
+  pyInitials: pyInitials,
+  pyRemember: pyRemember,
+  pyHas: pyHas,
+  pyCandidates: pyCandidates,
+  FOLLOW: FOLLOW,
+  followKey: followKey,
+  followEpInfo: followEpInfo,
+  followHas: followHas,
+  followToggle: followToggle,
+  followMarkRead: followMarkRead,
+  followMarkAllRead: followMarkAllRead,
+  followActive: followActive,
+  followSchedule: followSchedule,
+  followOnViewChange: followOnViewChange,
+  followStep: followStep,
+  followCheckNow: followCheckNow,
+  followBadge: followBadge,
+  renderFollow: renderFollow,
+  fetchChildrenAll: fetchChildrenAll,
+  renderAggregatedAll: renderAggregatedAll,
 };
