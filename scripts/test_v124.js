@@ -138,7 +138,7 @@ ok('渲染层已订阅 mpv 断流事件', typeof embedEventHandler === 'function
 const ch = { name: '测试台', urls: ['http://t/bad1.m3u8', 'http://t/bad2.m3u8', 'http://t/good3.m3u8'], good: {} };
 const origTimeout = ls.timeoutSec;
 ls.autoSwitch = true;
-ls.timeoutSec = 8;   // graceMs=8000ms → 前 8s 内 core-idle 连续 2 次(3s)即判死
+ls.timeoutSec = 5;   // v1.25.2 起：宽限期 5s（起播期 core-idle 持续 true，等满 5s 才判死）
 
 // 3a) 轮询发现坏线 → 单向推进到好线并停住
 queryIdle = true;
@@ -147,11 +147,15 @@ api.livePlayChannel(ch, 0);
 ok('首次开播走第 1 条线路', ls.lineIdx === 0 && embedCalls.length === 1);
 
 setTimeout(() => {
-  ok('core-idle 连续判死 → 自动切第 2 条并标记坏线', ls.lineIdx === 1 && ch.good[ch.urls[0]] === false);
+  ok('宽限期内不误杀慢起播源（3.6s 仍在第 1 条）', ls.lineIdx === 0 && ch.good[ch.urls[0]] !== false);
 }, 3600);
 
 setTimeout(() => {
-  ok('第 2 条也判死 → 单向推进到第 3 条（不来回跳）', ls.lineIdx === 2 && ch.good[ch.urls[1]] === false);
+  ok('起播超时(满 5s)判死 → 自动切第 2 条并标记坏线', ls.lineIdx === 1 && ch.good[ch.urls[0]] === false);
+}, 6600);
+
+setTimeout(() => {
+  ok('第 2 条起播超时 → 单向推进到第 3 条（不来回跳）', ls.lineIdx === 2 && ch.good[ch.urls[1]] === false);
   ok('第 3 条正常出画面后不再换线', embedCalls.length === 3 && ls.lineIdx === 2);
 
   // 3b) end-file 事件触发换线（等开播微任务完成再发事件）
@@ -200,5 +204,5 @@ setTimeout(() => {
       }, 20);
     }, 400);
   }, 20);
-}, 9700);
+}, 13700);
 }, 80);

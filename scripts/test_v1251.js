@@ -87,7 +87,7 @@ let threw2 = null;
 try { onLeaveFullScreen(); } catch (e) { threw2 = e; }
 ok('第二轮 ESC 退出不崩溃', !threw2 && ctx.embedFullscreen === false);
 
-ok('版本号 1.25.1', pkg.version === '1.25.1');
+ok('版本不低于 1.25.1', (() => { const a = pkg.version.split('.').map(Number), b = [1, 25, 1]; return a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] >= b[2]))); })());
 
 console.log('\nv1.25.1: ' + pass + '/' + (pass + fail));
 if (fail) process.exit(1);

@@ -106,7 +106,7 @@ ok('ESC keydown 单例绑定且只退全屏（非 toggle）',
   /MS\.liveEmbedFullscreen\(false\)/.test(app) &&
   !/if \(e\.key === 'Escape' && liveState\.fullscreen\) liveToggleFullscreen\(\)/.test(app));
 ok('直播工具栏提供换源超时下拉', /id="selLiveTimeout"/.test(app) && /换源超时/.test(app) && /\.live-timeout select/.test(css));
-ok('换源超时选项覆盖 5~20 秒', /\[5, 8, 12, 15, 20\]/.test(app));
+ok('换源超时选项覆盖 5~30 秒', /\[5, 8, 12, 15, 20, 30\]/.test(app));
 ok('换源超时变更落盘', /liveState\.timeoutSec = Number\(e\.target\.value\)/.test(app) && /saveLiveSettings\(\)/.test(app));
 ok('版本不低于 1.25.0', (() => { const a = pkg.version.split('.').map(Number), b = [1, 25, 0]; return a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] >= b[2]))); })());
 

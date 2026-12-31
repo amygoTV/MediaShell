@@ -2605,6 +2605,7 @@ let liveState = {
   _switchUntil: 0,  // v1.24：自动换源冷却窗口，避免旧 mpv 事件/轮询重复触发
   _playToken: 0,    // v1.24：每次开播递增，丢弃上一次播放的迟到事件
   _idleStreak: 0,
+  _started: false,  // v1.25.2：本次播放是否已出过画面（避开启动期误判死）
   // v1.13：线路健康缓存（参考 TVBox live-health.json），按 URL 存 {ok, ts}，避免每次进直播页全量重探
   health: loadLS('ms_live_health_v1', {}),
 };
@@ -2854,7 +2855,7 @@ async function probeChannelLazy(ch) {
 function renderLive() {
   const c = $('#content');
   // v1.25：换源判定超时可选（落盘 ms_live_timeout / settings.liveTimeout）
-  const topts = [5, 8, 12, 15, 20];
+  const topts = [5, 8, 12, 15, 20, 30];
   if (topts.indexOf(liveState.timeoutSec) < 0) topts.push(liveState.timeoutSec);
   topts.sort((a, b) => a - b);
   c.innerHTML =
@@ -2903,7 +2904,7 @@ function renderLive() {
           '<button id="btnLivePiP" class="mini-btn" title="画中画：把画面缩到右下角悬浮">⧉ 小窗</button>' +
           '<label class="live-auto-switch" title="线路起不来或播放中断时，自动切到下一条线路"><input type="checkbox" id="swLiveAutoSwitch"' +
             (liveState.autoSwitch ? ' checked' : '') + '> 自动换源</label>' +
-          '<label class="live-timeout" title="起播宽限期：期内连续 2 次(3s)无画面即换源，之后连续 3 次(4.5s)才换；另有 3s 换源冷却"><span>换源超时</span>' +
+          '<label class="live-timeout" title="起播等待上限：换源前最多等这么久出画面（tsfile 类慢源首帧可能要 5~20 秒）；播放中连续 3 次(4.5s)无画面也会换源；另有 3s 换源冷却"><span>换源超时</span>' +
             '<select id="selLiveTimeout">' +
               topts.map((n) => '<option value="' + n + '"' + (Number(liveState.timeoutSec) === n ? ' selected' : '') + '>' + n + 's</option>').join('') +
             '</select></label>' +
@@ -3132,8 +3133,10 @@ function startEmbedStatePoll() {
   stopEmbedStatePoll();
   const startedAt = Date.now();
   const token = liveState._playToken;
-  const graceMs = Math.max(5000, Math.min(20000, (liveState.timeoutSec || 8) * 1000));
+  // v1.25.2：换源超时 = 起播等待上限（5~30s，默认 8s）。宽限期内只等不判死。
+  const graceMs = Math.max(5000, Math.min(30000, (liveState.timeoutSec || 8) * 1000));
   liveState._idleStreak = 0;
+  liveState._started = false;   // v1.25.2：是否已真正出过画面（观测到 core-idle 变 false）
   liveState._poll = setInterval(async () => {
     if (!liveState.embedded || !liveState.playing || !MS.liveEmbedQuery) return;
     if (token !== liveState._playToken) return;
@@ -3152,17 +3155,30 @@ function startEmbedStatePoll() {
       if (p && p.value != null) liveState.paused = !!p.value;
       liveUpdateStateChip(liveState.paused);
       if (!liveState.autoSwitch || liveState.paused) { liveState._idleStreak = 0; return; }
-      const dead = (eof && eof.value === true) || (idle && idle.value === true);
-      if (dead) {
-        liveState._idleStreak = (liveState._idleStreak || 0) + 1;
-        // 启动宽限期内 core-idle 连续 2 次(3s)即判死；播放中连续 3 次(4.5s)才判死，抗短暂缓冲
-        const need = Date.now() - startedAt < graceMs ? 2 : 3;
-        if (liveState._idleStreak >= need) {
-          liveAutoNextLine(liveState.current, liveState.lineIdx, liveState._autoTried, '播放中断');
-          stopEmbedStatePoll();
-        }
-      } else {
+      const idleNow = !!(idle && idle.value === true);
+      const eofNow = !!(eof && eof.value === true);
+      if (!idleNow && !eofNow) {
+        // core-idle=false 说明已真正开始播放（出过画面）
+        liveState._started = true;
         liveState._idleStreak = 0;
+        return;
+      }
+      const elapsed = Date.now() - startedAt;
+      if (!liveState._started) {
+        // v1.25.2：启动阶段 core-idle 从进程启动到首帧一直为 true（tsfile 类源实测首帧 5~21s，
+        // 首个切片常无 SPS/PPS → non-existing PPS）。旧逻辑宽限期内 2 次(3s)就判死，
+        // 会把能播的慢源直接换走。现在宽限期内只等不判死，等满「换源超时」仍无画面才换线。
+        if (elapsed < graceMs) { liveState._idleStreak = 0; return; }
+        liveAutoNextLine(liveState.current, liveState.lineIdx, liveState._autoTried,
+          '起播超时(' + Math.round(elapsed / 1000) + 's)');
+        stopEmbedStatePoll();
+        return;
+      }
+      liveState._idleStreak = (liveState._idleStreak || 0) + 1;
+      // 播放中连续 3 次(4.5s)无画面才判中断，抗短暂缓冲
+      if (liveState._idleStreak >= 3) {
+        liveAutoNextLine(liveState.current, liveState.lineIdx, liveState._autoTried, '播放中断');
+        stopEmbedStatePoll();
       }
     } catch (e) {}
   }, 1500);

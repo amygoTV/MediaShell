@@ -4,6 +4,10 @@
 
 ## 版本
 
+### v1.25.2
+- **修自动换源误杀慢起播源（「有些直播源无法播放」根因）**：mpv 启动后到首帧前 `core-idle` 一直为 `true`（实测 tsfile 类源首帧 5~21s，首片缺 SPS/PPS 报 `non-existing PPS 0 referenced`），而 v1.24 轮询在宽限期内连续 2 次（约 3s）就判死换源，能播的慢源 3 秒被切走，「换源超时」设置形同虚设。改为：**启动期（尚未观测到 `core-idle=false`）宽限期内只等不判死，等满「换源超时」仍无画面才换线**；出过画面后再按「连续 3 次 4.5s 无画面」判中断。换源超时上限放宽到 30s（新增 30s 选项），提示文案同步改为「起播等待上限」。
+- 新增 `test_v1252.js` 15/15（假时钟行为级验证宽限期内不误杀、满期换线、播放中 3 次判中断）；`test_v124.js` 适配新时序并断言 3.6s 不误杀；16 套件共 397 项全绿。
+
 ### v1.25.1
 - **修 ESC 仍退出软件（主进程栈溢出崩溃）**：v1.25 已在 mpv 侧用 `ESC ignore` + `--input-vo-keyboard=no` 拦住 quit，但全屏按 ESC 时 Electron 派发 `leave-full-screen` → 回调调 `setEmbedFullscreen(false)` → 其中先 `win.setFullScreen(false)` 再翻转 `embedFullscreen`，导致 `leave-full-screen` 再次被触发并无限递归，主进程抛 `RangeError: Maximum call stack size exceeded` 直接崩溃（任务栏图标消失、mpv 残留）。现改为状态先翻转、加 `embedFsSyncing` 重入守卫与幂等短路，彻底切断递归。
 - 同步修正 `test_v125.js` 写死的版本断言为「不低于 1.25.0」；新增 `test_v1251.js` 14/14（行为级模拟同步 leave-full-screen 重入），15 套件共 370 项全绿。目录版实机复现验证 ESC 后软件与 mpv 均存活；单文件便携版同步升级到 1.25.1。
