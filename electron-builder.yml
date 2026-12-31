@@ -12,9 +12,9 @@ files:
   - "!node_modules/**"
 extraResources:
   - from: seed
-    to: resources/seed
+    to: seed
   - from: players
-    to: resources/players
+    to: players
 asar: true
 compression: maximum
 win:

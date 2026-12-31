@@ -13,7 +13,45 @@
  */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFileSync } = require('child_process');
+
+// v1.25.1：electron-builder 24.13.3 内置 asar 打包器生成的头部 pickle 为
+// (4, n+11, n+7, n) 并含额外对齐字节，Electron 28.3.3 无法解析（Failed to parse header）。
+// 这里按 Electron 28 期望格式 (4, n+8, n+4, n) + 无填充正文 + SHA256 blocks 重写 app.asar。
+function packAsarElectron28(stageDir, outAsar) {
+  let bodyLen = 0;
+  const parts = [];
+  function walk(dir, rel) {
+    const tree = {};
+    for (const name of fs.readdirSync(dir).sort()) {
+      const full = path.join(dir, name);
+      const st = fs.statSync(full);
+      if (st.isDirectory()) {
+        tree[name] = { files: walk(full, rel ? rel + '/' + name : name) };
+      } else {
+        const data = fs.readFileSync(full);
+        const sha = crypto.createHash('sha256').update(data).digest('hex');
+        tree[name] = {
+          size: data.length,
+          offset: String(bodyLen),
+          integrity: { algorithm: 'SHA256', hash: sha, blocks: [sha] },
+        };
+        bodyLen += data.length;
+        parts.push(data);
+      }
+    }
+    return tree;
+  }
+  const hdr = Buffer.from(JSON.stringify({ files: walk(stageDir, '') }), 'utf8');
+  const n = hdr.length;
+  const pickle = Buffer.alloc(16);
+  pickle.writeUInt32LE(4, 0);
+  pickle.writeUInt32LE(n + 8, 4);
+  pickle.writeUInt32LE(n + 4, 8);
+  pickle.writeUInt32LE(n, 12);
+  fs.writeFileSync(outAsar, Buffer.concat([pickle, hdr, ...parts]));
+}
 
 const CACHE_ROOTS = [
   process.env.ELECTRON_BUILDER_CACHE,
@@ -67,6 +105,20 @@ async function afterPack(context) {
   } catch (e) {
     const msg = (e.stderr && e.stderr.toString()) || e.message || '';
     console.log('  [icon] 注入失败（忽略）: ' + msg.slice(0, 160));
+  }
+  try {
+    const projectDir = (context && context.packager && context.packager.projectDir)
+      || (context && context.projectDir)
+      || path.join(__dirname, '..');
+    const stageDir = path.join(projectDir, '_stage');
+    const outAsar = path.join(appOutDir, 'resources', 'app.asar');
+    console.log('  [icon] asar Fix: stage=' + stageDir + ' exists=' + fs.existsSync(stageDir) + ' out=' + outAsar + ' exists=' + fs.existsSync(outAsar));
+    if (fs.existsSync(stageDir) && fs.existsSync(outAsar)) {
+      packAsarElectron28(stageDir, outAsar);
+      console.log('  [icon] 已重写 app.asar 为 Electron 28 兼容格式');
+    }
+  } catch (e) {
+    console.log('  [icon] app.asar 重写失败: ' + String(e && e.message || e));
   }
 }
 

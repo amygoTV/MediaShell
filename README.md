@@ -4,6 +4,11 @@
 
 ## 版本
 
+### v1.25.1
+- **修 ESC 仍退出软件（主进程栈溢出崩溃）**：v1.25 已在 mpv 侧用 `ESC ignore` + `--input-vo-keyboard=no` 拦住 quit，但全屏按 ESC 时 Electron 派发 `leave-full-screen` → 回调调 `setEmbedFullscreen(false)` → 其中先 `win.setFullScreen(false)` 再翻转 `embedFullscreen`，导致 `leave-full-screen` 再次被触发并无限递归，主进程抛 `RangeError: Maximum call stack size exceeded` 直接崩溃（任务栏图标消失、mpv 残留）。现改为状态先翻转、加 `embedFsSyncing` 重入守卫与幂等短路，彻底切断递归。
+- 同步修正 `test_v125.js` 写死的版本断言为「不低于 1.25.0」；新增 `test_v1251.js` 14/14（行为级模拟同步 leave-full-screen 重入），15 套件共 370 项全绿。目录版实机复现验证 ESC 后软件与 mpv 均存活；单文件便携版同步升级到 1.25.1。
+- 便携版打包链修复：`electron-builder.yml` 的 `extraResources.to` 去掉多余 `resources/` 前缀（原配置把 mpv/seed 错打到 `resources/resources/*`）；`scripts/apply_icon.js` 在 afterPack 阶段按 Electron 28 格式重写 `app.asar`（pickle `(4,n+8,n+4,n)`、无对齐填充、SHA256 blocks），修掉 electron-builder 24.13.3 内置 asar 打包器产物无法被 Electron 28.3.3 解析的问题。
+
 ### v1.25.0
 - **ESC 只退全屏、不再退出软件**：根因是 mpv 内置默认键位 `ESC quit`（代码注释误写成 `ESC → cycle fullscreen`），而自定义 `input.conf` 只屏蔽了 `q/Q`；全屏时焦点在 mpv `--wid` 子窗口，按 ESC 直接把 mpv 进程杀掉、留下全屏置顶空壳。现 `input.conf` 加 `ESC ignore`、mpv 启动参数加 `--input-vo-keyboard=no`、进全屏后把键盘焦点交还 Electron 主窗口，ESC 由 `leave-full-screen` + 单例 keydown 监听器（只请求退全屏、不做 toggle）幂等处理；mpv 意外退出时自动收掉全屏并同步渲染层。
 - **直播换源超时可视化设定**：直播工具栏新增「换源超时」下拉（5/8/12/15/20 秒，默认 8s），落盘 `ms_live_timeout` 与 `settings.liveTimeout`。该值控制起播宽限期 `graceMs`（期内连续 2 次 1.5s 轮询无画面即换源、之后连续 3 次才换）；换源冷却固定 3s。

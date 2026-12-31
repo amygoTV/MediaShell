@@ -941,9 +941,16 @@ const PIP_W = 480, PIP_H = 270, PIP_MARGIN = 24;
 // 正解是让承载窗口（父窗口）铺满屏幕、mpv 子窗口随 WM_SIZE 自动跟随。
 let embedFullscreen = false;
 let embedFsBounds = null;
+// v1.25.1：leave-full-screen ↔ setEmbedFullscreen 重入守卫。
+// 旧实现先调用 win.setFullScreen(false) 再翻转 embedFullscreen，ESC 触发的
+// leave-full-screen 会再次调用 setEmbedFullscreen(false) → 无限递归 → 主进程栈溢出崩溃。
+let embedFsSyncing = false;
 
 function setEmbedFullscreen(on) {
+  on = !!on;
+  if (embedFsSyncing || on === embedFullscreen) return { ok: true, fullscreen: embedFullscreen };
   if (!embedCarrier || embedCarrier.isDestroyed()) return { error: 'no-carrier' };
+  embedFsSyncing = true;
   try {
     if (on && !embedFullscreen) {
       if (embedPip) setEmbedPip(false);   // 小窗态先还原，避免两套 bounds 抢
@@ -959,15 +966,16 @@ function setEmbedFullscreen(on) {
       // v1.25：把键盘焦点交还主窗口，ESC 由 Electron 退出全屏（mpv 子窗口已禁键盘）
       try { win.focus(); win.webContents.focus(); } catch (e) {}
     } else if (!on && embedFullscreen) {
+      embedFullscreen = false;            // 先翻状态，再改窗口全屏态，切断事件重入
       try { win.setFullScreen(false); } catch (e) {}
       embedCarrier.setAlwaysOnTop(false);
-      embedFullscreen = false;
       if (embedFsBounds) embedCarrier.setBounds(embedFsBounds);
       embedFsBounds = null;
       syncEmbedCarrier();                 // 按最新播放区矩形复位
     }
     return { ok: true, fullscreen: embedFullscreen };
   } catch (e) { return { error: String(e && e.message || e) }; }
+  finally { embedFsSyncing = false; }
 }
 ipcMain.handle('live-embed-fullscreen', async (_e, on) => setEmbedFullscreen(!!on));
 
