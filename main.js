@@ -796,15 +796,16 @@ let embedMpvLogPath = null;
 
 // 生成 mpv 的 input.conf（必须放在纯 ASCII 路径，否则 mpv 打不开）
 // 注意：--input-conf 只是替换「用户配置文件」，mpv 内置键位仍生效
-//   （ESC → cycle fullscreen、空格 → pause 等都还在）
+//   （默认 ESC / q / Q 都是 quit，不是 cycle fullscreen！v1.25 踩坑）
 function embedInputConf() {
   try {
     const dir = path.join(process.env.TEMP || process.env.TMP || 'C:\\Windows\\Temp', 'MediaShell');
     fs.mkdirSync(dir, { recursive: true });
     const p = path.join(dir, 'input.conf');
     const body = [
-      '# MediaShell 内嵌播放键位（v1.12）',
-      '# 画面挂在壳内播放区，双击切全屏；禁止 q/Q 直接退出整条直播',
+      '# MediaShell 内嵌播放键位（v1.25）',
+      '# ESC 交由 Electron 退出全屏，禁止 mpv 内置 quit 杀掉播放器',
+      'ESC ignore',
       'q ignore',
       'Q ignore',
       'MBTN_LEFT ignore',
@@ -955,6 +956,8 @@ function setEmbedFullscreen(on) {
       try { embedCarrier.showInactive(); } catch (e) {}
       embedFullscreen = true;
       showOverlay(false);                 // 按钮已移出画面，全屏时不显示浮层
+      // v1.25：把键盘焦点交还主窗口，ESC 由 Electron 退出全屏（mpv 子窗口已禁键盘）
+      try { win.focus(); win.webContents.focus(); } catch (e) {}
     } else if (!on && embedFullscreen) {
       try { win.setFullScreen(false); } catch (e) {}
       embedCarrier.setAlwaysOnTop(false);
@@ -1089,9 +1092,10 @@ ipcMain.handle('live-embed', async (_e, playerKey, url, decodeMode, rect) => {
       '--hwdec=' + (decodeMode === 'software' ? 'no' : 'auto-safe'),
       '--vo=gpu', '--cache-secs=8', '--profile=fast',
       '--force-window=yes', '--no-osc', '--title-bar=no',
+      // v1.25：不让 mpv 视频子窗口吃键盘消息，ESC 交给 Electron 退出全屏；
+      // 单击暂停/双击全屏走渲染层，不依赖 mpv 键盘绑定。
+      '--input-vo-keyboard=no',
       '--input-ipc-server=' + embedPipeName];
-    // 自定义键位：保留 mpv 内置键位（ESC 退出全屏 / 空格暂停），
-    // 但禁止 q/Q 直接退出进程（会连累整条直播），并让双击画面切换全屏。
     if (inputConf) args.push('--input-conf=' + inputConf);
     if (mpvLogPath) args.push('--log-file=' + mpvLogPath);
     args.push(url);
@@ -1112,7 +1116,14 @@ ipcMain.handle('live-embed', async (_e, playerKey, url, decodeMode, rect) => {
       fs.appendFileSync(idx, '[' + new Date().toISOString() + '] ' + playerKey +
         ' exe=' + exe + '\n  args=' + args.join(' ') + '\n', 'utf8');
     } catch (e) {}
-    child.on('exit', () => { if (embedChild === child) embedChild = null; });
+    child.on('exit', () => {
+      if (embedChild === child) embedChild = null;
+      // v1.25：mpv 意外退出（如 ESC quit）时收掉全屏，避免全屏置顶空壳遮住主窗口
+      if (embedFullscreen) {
+        try { setEmbedFullscreen(false); } catch (e) {}
+        try { win.webContents.send('live-embed-fullscreen-changed', false); } catch (e) {}
+      }
+    });
     // v1.22：按钮移出画面（区外工具栏常显），不再创建/显示贴在画面上的浮层。
     // 返回 overlay:false 让渲染层 liveSetToolsFallback(true) 显示区外那份工具栏。
     const overlayOk = showOverlay(false);

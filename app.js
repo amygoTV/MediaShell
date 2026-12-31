@@ -2853,6 +2853,10 @@ async function probeChannelLazy(ch) {
 
 function renderLive() {
   const c = $('#content');
+  // v1.25：换源判定超时可选（落盘 ms_live_timeout / settings.liveTimeout）
+  const topts = [5, 8, 12, 15, 20];
+  if (topts.indexOf(liveState.timeoutSec) < 0) topts.push(liveState.timeoutSec);
+  topts.sort((a, b) => a - b);
   c.innerHTML =
     '<div class="live-wrap">' +
       '<aside class="live-cats">' +
@@ -2899,6 +2903,10 @@ function renderLive() {
           '<button id="btnLivePiP" class="mini-btn" title="画中画：把画面缩到右下角悬浮">⧉ 小窗</button>' +
           '<label class="live-auto-switch" title="线路起不来或播放中断时，自动切到下一条线路"><input type="checkbox" id="swLiveAutoSwitch"' +
             (liveState.autoSwitch ? ' checked' : '') + '> 自动换源</label>' +
+          '<label class="live-timeout" title="起播宽限期：期内连续 2 次(3s)无画面即换源，之后连续 3 次(4.5s)才换；另有 3s 换源冷却"><span>换源超时</span>' +
+            '<select id="selLiveTimeout">' +
+              topts.map((n) => '<option value="' + n + '"' + (Number(liveState.timeoutSec) === n ? ' selected' : '') + '>' + n + 's</option>').join('') +
+            '</select></label>' +
         '</div>' +
         '<div class="live-lines" id="liveLines"></div>' +
       '</section>' +
@@ -2912,6 +2920,12 @@ function renderLive() {
     liveState.autoSwitch = !!e.target.checked;
     saveLiveSettings();
     toast(liveState.autoSwitch ? '已开启直播自动换源' : '已关闭直播自动换源');
+  };
+  const selTo = $('#selLiveTimeout');
+  if (selTo) selTo.onchange = (e) => {
+    liveState.timeoutSec = Number(e.target.value) || 8;
+    saveLiveSettings();
+    toast('直播换源判定超时：' + liveState.timeoutSec + ' 秒');
   };
   $('#setDecoder').onchange = (e) => { liveState.decoder = e.target.value; saveLiveSettings(); toast('解码方式：' + e.target.selectedOptions[0].text); if (liveState.current) livePlay(liveState.lineIdx); };
   $('#setPlayer').onchange = (e) => {
@@ -3278,10 +3292,18 @@ function bindLiveControls() {
       liveAutoNextLine(ch, liveState.lineIdx, liveState._autoTried, '播放中断(' + (ev.reason || 'eof') + ')');
     });
   }
-  // Esc 兜底（Electron 的 leave-full-screen 与这里都幂等，不会双切）
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && liveState.fullscreen) liveToggleFullscreen();
-  }, true);
+  // v1.25：Esc 只做「退全屏」，绝不能 toggle —— 与 main 的 leave-full-screen 同时触发时会重新进全屏；
+  // 单例绑定，避免每次 renderLive() 累积 document 监听器。
+  if (!bindLiveControls._escBound) {
+    bindLiveControls._escBound = true;
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && liveState.fullscreen) {
+        liveState.fullscreen = false;
+        updateLiveFsButton();
+        if (MS.liveEmbedFullscreen) MS.liveEmbedFullscreen(false).catch(() => {});
+      }
+    }, true);
+  }
   // 播放中隐藏中央图标；暂停时短暂闪现（不常驻）
   v.addEventListener('play', () => { const cp = $('#liveCenterPlay'); if (cp) cp.classList.add('hidden'); });
   v.addEventListener('pause', () => { if (liveState.playing) liveFlashIcon(true); });

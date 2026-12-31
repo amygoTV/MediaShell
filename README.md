@@ -4,6 +4,11 @@
 
 ## 版本
 
+### v1.25.0
+- **ESC 只退全屏、不再退出软件**：根因是 mpv 内置默认键位 `ESC quit`（代码注释误写成 `ESC → cycle fullscreen`），而自定义 `input.conf` 只屏蔽了 `q/Q`；全屏时焦点在 mpv `--wid` 子窗口，按 ESC 直接把 mpv 进程杀掉、留下全屏置顶空壳。现 `input.conf` 加 `ESC ignore`、mpv 启动参数加 `--input-vo-keyboard=no`、进全屏后把键盘焦点交还 Electron 主窗口，ESC 由 `leave-full-screen` + 单例 keydown 监听器（只请求退全屏、不做 toggle）幂等处理；mpv 意外退出时自动收掉全屏并同步渲染层。
+- **直播换源超时可视化设定**：直播工具栏新增「换源超时」下拉（5/8/12/15/20 秒，默认 8s），落盘 `ms_live_timeout` 与 `settings.liveTimeout`。该值控制起播宽限期 `graceMs`（期内连续 2 次 1.5s 轮询无画面即换源、之后连续 3 次才换）；换源冷却固定 3s。
+- 测试：新增 `test_v125.js` 15/15，13 套件共 356 项全绿；21 文件 asar integrity 全通过。
+
 ### v1.24.0
 - **直播自动换源**：旧实现只在外部播放器启动报错时换线，内嵌 mpv 启动后立即报告「已在播放区播放」，死链/断流不会检测。现主进程解析 mpv IPC 的 `end-file` 事件（过滤主动停播 quit/stop/redirect）并经 `live-embed-event` 转发；渲染层轮询 `core-idle`/`eof-reached` 作兜底（启动宽限期 2 次 3s 判死、播放中 3 次 4.5s 抗短暂缓冲）；内嵌启动失败也先自动换线。换线按播放会话累积 `tried` 单向推进（修来回跳），带 3s 冷却窗口与播放 token 防迟到事件误触发；直播工具栏提供「自动换源」开关（默认开，落盘 `ms_live_auto_switch`）。
 - **直播页右侧常驻文字移除**：删除底部 `.live-hint`、播放区中央「播放器未启动」说明与常驻 `#liveMsg` 文案，故障/换源改走 2.2s 自动消失的 toast；只保留动态播放状态胶囊与操作控件。
