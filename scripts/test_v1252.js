@@ -37,7 +37,7 @@ ok('宽限期上限放宽到 30s', /Math\.max\(5000, Math\.min\(30000, \(liveSta
 ok('播放中连续 3 次(4.5s)判中断保留', /liveState\._idleStreak >= 3/.test(fnSrc) && /播放中断/.test(fnSrc));
 ok('换源超时选项含 30s', /\[5, 8, 12, 15, 20, 30\]/.test(app));
 ok('提示文案改为起播等待上限', /起播等待上限/.test(app) && !/期内连续 2 次\(3s\)无画面即换源/.test(app));
-ok('版本号 1.25.2', pkg.version === '1.25.2');
+ok('版本不低于 1.25.2', (() => { const a = pkg.version.split('.').map(Number), b = [1, 25, 2]; return a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] >= b[2]))); })());
 
 // ---------- 2. 行为级：手动驱动轮询 + 假时钟 ----------
 const ids = [...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]);

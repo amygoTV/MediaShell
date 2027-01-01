@@ -2606,9 +2606,18 @@ let liveState = {
   _playToken: 0,    // v1.24：每次开播递增，丢弃上一次播放的迟到事件
   _idleStreak: 0,
   _started: false,  // v1.25.2：本次播放是否已出过画面（避开启动期误判死）
+  // v1.26：画面卡顿检测基准 + 全部线路失败后的轮转退避
+  _lastPos: null,   // 上一次 time-pos
+  _lastPosAt: 0,    // 上一次观测到 time-pos 前进的时间
+  _cacheSince: 0,   // time-pos 不可读（缓冲）起始时间
+  _autoRound: 0,    // 全部线路失败后的轮转轮次（退避 4s→8s→16s→30s）
+  _retryTimer: null,// 轮转重试的待执行定时器
   // v1.13：线路健康缓存（参考 TVBox live-health.json），按 URL 存 {ok, ts}，避免每次进直播页全量重探
   health: loadLS('ms_live_health_v1', {}),
 };
+const LIVE_STALL_MS = 6000;       // v1.26：已起播后 time-pos 连续 6s 无前进 → 判画面卡住换源
+const LIVE_RETRY_BASE_MS = 4000;  // v1.26：全部线路失败后的首次轮转等待
+const LIVE_RETRY_MAX_MS = 30000;  // v1.26：轮转等待上限
 const LIVE_HEALTH_TTL = 6 * 3600 * 1000;  // 6 小时内复用缓存结果
 function saveLiveHealth() { saveLS('ms_live_health_v1', liveState.health); }
 function healthFresh(u) {
@@ -3075,6 +3084,8 @@ function livePlay(lineIdx) {
 }
 function liveStop() {
   clearTimeout(liveState.timer); liveState.timer = null;
+  // v1.26：离开/切台时取消待执行的轮转重试，避免走了还自动开播
+  if (liveState._retryTimer) { clearTimeout(liveState._retryTimer); liveState._retryTimer = null; }
   // 关掉本壳启动的外部播放器窗口，避免换频道/离开直播页后 mpv 残留、多个窗口并存
   try { if (MS.stopExternal) MS.stopExternal(); } catch (e) {}
   // v1.12：同时销毁内嵌承载窗口与内嵌的 mpv（否则会留下一个空的黑框）
@@ -3137,6 +3148,10 @@ function startEmbedStatePoll() {
   const graceMs = Math.max(5000, Math.min(30000, (liveState.timeoutSec || 8) * 1000));
   liveState._idleStreak = 0;
   liveState._started = false;   // v1.25.2：是否已真正出过画面（观测到 core-idle 变 false）
+  // v1.26：卡顿检测基准重置（每次开播/换线重新计时）
+  liveState._lastPos = null;
+  liveState._lastPosAt = 0;
+  liveState._cacheSince = 0;
   liveState._poll = setInterval(async () => {
     if (!liveState.embedded || !liveState.playing || !MS.liveEmbedQuery) return;
     if (token !== liveState._playToken) return;
@@ -3146,21 +3161,60 @@ function startEmbedStatePoll() {
       const info = MS.liveEmbedInfo ? await MS.liveEmbedInfo() : null;
       if (info && info.fullscreen != null) liveState.fullscreen = !!info.fullscreen;
       if (info && info.pip != null) liveState.pip = !!info.pip;
-      const [p, idle, eof] = await Promise.all([
+      const [p, idle, eof, tpos, pfc] = await Promise.all([
         MS.liveEmbedQuery('pause'),
         MS.liveEmbedQuery('core-idle'),
         MS.liveEmbedQuery('eof-reached'),
+        MS.liveEmbedQuery('time-pos'),
+        MS.liveEmbedQuery('paused-for-cache'),
       ]);
       if (token !== liveState._playToken) return;
       if (p && p.value != null) liveState.paused = !!p.value;
       liveUpdateStateChip(liveState.paused);
-      if (!liveState.autoSwitch || liveState.paused) { liveState._idleStreak = 0; return; }
+      if (!liveState.autoSwitch || liveState.paused) {
+        liveState._idleStreak = 0;
+        liveState._lastPos = null; liveState._lastPosAt = 0; liveState._cacheSince = 0;
+        return;
+      }
       const idleNow = !!(idle && idle.value === true);
       const eofNow = !!(eof && eof.value === true);
       if (!idleNow && !eofNow) {
         // core-idle=false 说明已真正开始播放（出过画面）
-        liveState._started = true;
+        if (!liveState._started) {
+          liveState._started = true;
+          liveState._autoRound = 0;   // v1.26：出画面即视为成功，轮转退避清零
+        }
         liveState._idleStreak = 0;
+        // v1.26：画面卡住检测 —— 已起播后 mpv 可能既不 core-idle 也不 eof（流卡在最后一帧、
+        // 或反复缓冲），旧轮询只看 idle/eof 会一直"不管"。用 time-pos 是否前进判断：
+        // 连续 LIVE_STALL_MS(6s) 无前进（或回退/不动）即判卡住并自动换源。
+        const now = Date.now();
+        const pos = tpos && typeof tpos.value === 'number' && isFinite(tpos.value) ? tpos.value : null;
+        const forCache = !!(pfc && pfc.value === true);
+        if (pos != null) {
+          liveState._cacheSince = 0;
+          if (liveState._lastPos == null || Math.abs(pos - liveState._lastPos) >= 0.2) {
+            liveState._lastPos = pos;
+            liveState._lastPosAt = now;
+            return;
+          }
+          const stalled = now - (liveState._lastPosAt || now);
+          if (stalled >= LIVE_STALL_MS) {
+            liveAutoNextLine(liveState.current, liveState.lineIdx, liveState._autoTried,
+              '画面卡住 ' + Math.round(stalled / 1000) + 's');
+            stopEmbedStatePoll();
+          }
+          return;
+        }
+        // time-pos 不可读：缓冲中（paused-for-cache）或流已失去可播位置；持续为真也算卡住
+        // 停滞起点优先取最后一次确认前进的时刻（_lastPosAt），检测总停滞时长更准时
+        if (!liveState._cacheSince) liveState._cacheSince = liveState._lastPosAt || now;
+        const stalled = now - liveState._cacheSince;
+        if (stalled >= LIVE_STALL_MS) {
+          liveAutoNextLine(liveState.current, liveState.lineIdx, liveState._autoTried,
+            (forCache ? '缓冲卡住 ' : '画面卡住 ') + Math.round(stalled / 1000) + 's');
+          stopEmbedStatePoll();
+        }
         return;
       }
       const elapsed = Date.now() - startedAt;
@@ -3330,7 +3384,11 @@ function liveShowMsg(text) {
   toast(text);
 }
 function livePlayChannel(ch, lineIdx, tried) {
+  // v1.26：手动切台/点线路传 undefined → 新会话（退出退避轮次）；自动换线/轮转重试继续沿用轮次
+  const isManual = !tried;
+  if (liveState._retryTimer) { clearTimeout(liveState._retryTimer); liveState._retryTimer = null; }
   liveStop();
+  if (isManual) { liveState._autoRound = 0; liveState._switchUntil = 0; }   // 手动新会话不受旧换源冷却影响
   // v1.13：失败自动换线——tried 记录本次已尝试的线路下标，避免来回死循环
   // v1.24：把 tried 挂到 liveState，让断流轮询/end-file 触发的换线也共享同一份累积集合
   tried = tried || new Set();
@@ -3338,6 +3396,7 @@ function livePlayChannel(ch, lineIdx, tried) {
   tried.add(lineIdx);
   liveState._playToken = (liveState._playToken || 0) + 1;
   liveState._idleStreak = 0;
+  liveState._lastPos = null; liveState._lastPosAt = 0; liveState._cacheSince = 0;
   liveState.current = ch;
   liveState.lineIdx = lineIdx;
   const now = $('#liveNow'); if (now) now.textContent = ch.name;
@@ -3425,7 +3484,22 @@ function liveAutoNextLine(ch, badIdx, tried, reason) {
     return gb - ga;
   });
   if (!order.length) {
-    liveShowMsg('全部 ' + ch.urls.length + ' 条线路均无法播放。' + reason + '（可点「检测线路」重探）');
+    // v1.26：全部线路都试过仍失败 → 自动轮转重试（指数退避 4s→8s→16s→30s 封顶），
+    // 不再像旧版那样停住不管；手动切台/点线路或出画面成功会清零轮次。
+    if (liveState._retryTimer) return;   // 已有待执行的轮转，防重复排程
+    liveState._autoRound = (liveState._autoRound || 0) + 1;
+    const waitMs = Math.min(LIVE_RETRY_MAX_MS, LIVE_RETRY_BASE_MS * Math.pow(2, liveState._autoRound - 1));
+    liveShowMsg('全部 ' + ch.urls.length + ' 条线路均无法播放（' + reason + '），' +
+      Math.round(waitMs / 1000) + 's 后自动重试（第 ' + liveState._autoRound + ' 轮）…');
+    liveState._switchUntil = Date.now() + waitMs + 3000;
+    const tok = liveState._playToken;
+    liveState._retryTimer = setTimeout(() => {
+      liveState._retryTimer = null;
+      if (tok !== liveState._playToken) return;       // 期间用户切台/点线路，放弃
+      if (!liveState.autoSwitch) return;
+      if (liveState.current !== ch) return;
+      livePlayChannel(ch, 0, new Set());
+    }, waitMs);
     return;
   }
   const next = order[0];
