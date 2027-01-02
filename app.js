@@ -3439,6 +3439,8 @@ function livePlayChannel(ch, lineIdx, tried) {
       liveShowMsg('已在播放区播放：' + ch.name + ' · 线路' + (lineIdx + 1) + '（mpv 硬解内嵌）');
       return;
     }
+    // v1.26.1：应用退出中主进程拒绝拉播放器——静默停止，不换线、不回退独立窗口
+    if (r && r.error === 'quitting') return;
     // v1.24：内嵌启动失败先自动换线，别急着退到独立窗口（失败线路独立窗口也多半打不开）
     if (liveState.autoSwitch && tried.size < ch.urls.length) {
       liveAutoNextLine(ch, lineIdx, tried, '内嵌启动失败：' + ((r && r.error) || '未知原因'));

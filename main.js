@@ -13,7 +13,7 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { URL } = require('url');
 const zlib = require('zlib');
 const { UserStore } = require('./user-store');
@@ -768,14 +768,19 @@ ipcMain.handle('detect-players', async () => {
 });
 // 当前由本壳启动的外部播放器进程（单实例：换台/换线/退出时先关掉，避免多窗口 + 后台残留声音）
 let externalChild = null;
-function killExternalPlayer() {
+// v1.26.1：退出中标记。退出瞬间 mpv 被 taskkill → 渲染层收到 end-file → 自动换源又拉起
+// 一个新 mpv → 应用退出后新 mpv 成孤儿继续出声。退出开始后一律拒绝再拉播放器。
+let appQuitting = false;
+function killExternalPlayer(sync) {
   if (!externalChild) return;
   const c = externalChild;
   externalChild = null;
   try {
     if (process.platform === 'win32' && c.pid) {
       // detached 进程需用 /T 连带子进程一起结束，否则 mpv 可能残留后台音频
-      spawn('taskkill', ['/PID', String(c.pid), '/T', '/F'], { stdio: 'ignore' });
+      // v1.26.1：退出路径用 spawnSync 同步等杀掉，避免主进程先退、taskkill 未及执行的竞态
+      if (sync) spawnSync('taskkill', ['/PID', String(c.pid), '/T', '/F'], { stdio: 'ignore' });
+      else spawn('taskkill', ['/PID', String(c.pid), '/T', '/F'], { stdio: 'ignore' });
     } else {
       c.kill('SIGTERM');
     }
@@ -906,7 +911,7 @@ ipcMain.handle('live-embed-query', async (_e, prop) => {
 });
 
 // 关闭承载窗口与内嵌播放器
-function closeEmbed() {
+function closeEmbed(sync) {
   if (embedSock) { try { embedSock.destroy(); } catch (e) {} embedSock = null; }
   embedPipeName = null;
   embedMpvLogPath = null;
@@ -915,7 +920,9 @@ function closeEmbed() {
     embedChild = null;
     try {
       if (process.platform === 'win32' && c.pid) {
-        spawn('taskkill', ['/PID', String(c.pid), '/T', '/F'], { stdio: 'ignore' });
+        // v1.26.1：退出路径用 spawnSync 同步等杀掉，防止退出竞态漏杀
+        if (sync) spawnSync('taskkill', ['/PID', String(c.pid), '/T', '/F'], { stdio: 'ignore' });
+        else spawn('taskkill', ['/PID', String(c.pid), '/T', '/F'], { stdio: 'ignore' });
       } else { c.kill('SIGTERM'); }
     } catch (e) {}
   }
@@ -1046,6 +1053,8 @@ function ensureEmbedCarrier(rect) {
 
 // 在承载窗口内启动 mpv（--wid 嵌入，不再弹出独立窗口）
 ipcMain.handle('live-embed', async (_e, playerKey, url, decodeMode, rect) => {
+  // v1.26.1：退出中拒绝再拉播放器（防孤儿 mpv 后台出声）
+  if (appQuitting) return { error: 'quitting' };
   let exe = (PLAYER_CANDIDATES[playerKey] || []).find((p) => { try { return fs.existsSync(p); } catch (e) { return false; } });
   if (!exe) return { error: '未找到播放器：' + playerKey };
   if (!rect || !rect.width || !rect.height) return { error: '播放区尺寸无效' };
@@ -1307,6 +1316,8 @@ ipcMain.handle('live-overlay-info', async () => {
 
 // 用外部播放器播放：解码方式用参数指定（硬解优先），超时由播放器自身处理
 ipcMain.handle('play-external', async (_e, playerKey, url, decodeMode) => {
+  // v1.26.1：退出中拒绝再拉播放器（防孤儿 mpv 后台出声）
+  if (appQuitting) return { error: 'quitting' };
   let exe = (PLAYER_CANDIDATES[playerKey] || []).find((p) => { try { return fs.existsSync(p); } catch (e) { return false; } });
   if (!exe) return { error: '未找到播放器：' + playerKey };
   let args;
@@ -1548,16 +1559,26 @@ ipcMain.handle('probe-stream', async (_e, url) => {
 });
 
 app.on('before-quit', () => {
+  // v1.26.1：先立「退出中」标记——此刻起渲染层若因 end-file 触发自动换源而请求
+  // 拉起新播放器，一律拒绝，杜绝「杀掉旧 mpv → 自动换源又拉新 mpv → 退出后孤儿出声」。
+  appQuitting = true;
   // 关闭壳时一并结束由本壳启动的外部播放器，避免关掉应用后 mpv 仍在后台播、有声音
-  killExternalPlayer();
+  // v1.26.1：退出路径同步杀，确保主进程退出前 mpv 已死
+  killExternalPlayer(true);
   // v1.12：同时销毁内嵌承载窗口与内嵌的 mpv
-  try { closeEmbed(); } catch (e) {}
+  try { closeEmbed(true); } catch (e) {}
   // v1.13.5：销毁右下角浮层窗口。
   // ⚠️ 必须显式销毁：浮层是独立 BrowserWindow，若残留则 window-all-closed 永不触发，
   // 主窗口关掉后应用会变成「看不见但进程还在」的僵尸状态。
   try { if (overlayWin && !overlayWin.isDestroyed()) overlayWin.destroy(); } catch (e) {}
   overlayWin = null;
   if (proxyServer) { try { proxyServer.close(); } catch (e) {} }
+});
+// v1.26.1：will-quit 再兜底清扫一遍——before-quit 与真正退出之间渲染层仍可能
+// 抢先发来 live-embed/play-external（已被 appQuitting 拒绝），这里再扫一次确保无残留。
+app.on('will-quit', () => {
+  killExternalPlayer(true);
+  try { closeEmbed(true); } catch (e) {}
 });
 
 // ---- 自检入口 --------------------------------------------------------------
